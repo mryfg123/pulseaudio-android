@@ -1,0 +1,1122 @@
+diff --git a/meson.build b/meson.build
+index 5cb6131..b322292 100644
+--- a/meson.build
++++ b/meson.build
+@@ -79,11 +79,6 @@ if host_machine.system() == 'windows'
+   privlibdir = bindir
+ endif
+ 
+-alsadatadir = get_option('alsadatadir')
+-if alsadatadir == ''
+-  alsadatadir = join_paths(datadir, 'pulseaudio', 'alsa-mixer')
+-endif
+-
+ pkgconfigdir = join_paths(libdir, 'pkgconfig')
+ pulselibexecdir = join_paths(libexecdir, 'pulse')
+ pulsesysconfdir = join_paths(sysconfdir, 'pulse')
+@@ -98,25 +93,6 @@ if host_machine.system() == 'windows'
+   modlibexecdir = bindir
+ endif
+ 
+-padsplibdir = get_option('padsplibdir')
+-if padsplibdir == ''
+-  padsplibdir = privlibdir
+-endif
+-
+-pulsedsp_location = get_option('pulsedsp-location')
+-if pulsedsp_location == ''
+-  pulsedsp_location = join_paths(prefix, padsplibdir)
+-endif
+-
+-systemduserunitdir = get_option('systemduserunitdir')
+-# the default value is set below
+-
+-udevrulesdir = get_option('udevrulesdir')
+-if udevrulesdir == ''
+-  # absolute path, otherwise meson prepends the prefix
+-  udevrulesdir = '/lib/udev/rules.d'
+-endif
+-
+ vapidir = join_paths(datadir, 'vala', 'vapi')
+ 
+ bashcompletiondir = get_option('bashcompletiondir')
+@@ -168,7 +144,6 @@ cdata.set_quoted('PA_SYSTEM_USER', get_option('system_user'))
+ cdata.set_quoted('PA_SYSTEM_GROUP', get_option('system_group'))
+ cdata.set_quoted('PA_ACCESS_GROUP', get_option('access_group'))
+ cdata.set_quoted('PA_CFLAGS', 'Not yet supported on meson')
+-cdata.set_quoted('PA_ALSA_DATA_DIR', alsadatadir)
+ cdata.set_quoted('DESKTOPFILEDIR', join_paths(datadir, 'applications'))
+ cdata.set_quoted('PULSE_LOCALEDIR', localedir)
+ cdata.set_quoted('GETTEXT_PACKAGE', 'pulseaudio')
+@@ -286,10 +261,6 @@ foreach h : check_headers
+   endif
+ endforeach
+ 
+-if cc.has_header('valgrind/memcheck.h', required: get_option('valgrind'))
+-  cdata.set('HAVE_VALGRIND_MEMCHECK_H', 1)
+-endif
+-
+ # FIXME: move this to the above set
+ if host_machine.system() != 'windows'
+   if cc.has_header('pthread.h')
+@@ -639,29 +610,8 @@ endif
+ 
+ sndfile_dep = dependency('sndfile', version : '>= 1.0.20')
+ 
+-libsystemd_dep = dependency('libsystemd', required : get_option('systemd'))
+-if libsystemd_dep.found()
+-  cdata.set('HAVE_SYSTEMD_DAEMON', 1)
+-  cdata.set('HAVE_SYSTEMD_LOGIN', 1)
+-  cdata.set('HAVE_SYSTEMD_JOURNAL', 1)
+-endif
+-
+ x11_dep = dependency('x11-xcb', required : get_option('x11'))
+ 
+-# OSS support
+-if cc.has_header('sys/soundcard.h', required: get_option('oss-output'))
+-  # OSS output via daemon module-detect
+-  cdata.set('HAVE_OSS_OUTPUT', 1)
+-  # OSS wrapper
+-  cdata.set('HAVE_OSS_WRAPPER', 1)
+-  cdata.set('PULSEDSP_LOCATION', pulsedsp_location)
+-endif
+-
+-fftw_dep = dependency('fftw3f', required : get_option('fftw'))
+-if fftw_dep.found()
+-  cdata.set('HAVE_FFTW', 1)
+-endif
+-
+ # Client library dependencies
+ 
+ if get_option('client')
+@@ -710,72 +660,13 @@ if get_option('daemon')
+     cdata.set('USE_SMOOTHER_2', 1)
+   endif
+ 
+-  alsa_dep = dependency('alsa', version : '>= 1.0.24', required : get_option('alsa'))
+-  if alsa_dep.found()
+-    cdata.set('HAVE_ALSA', 1)
+-    cdata.set('HAVE_ALSA_UCM', 1)
+-  endif
+-
+-  gio_dep = dependency('gio-2.0', version : '>= 2.26.0', required : false)
+-  if get_option('gsettings').enabled()
+-    assert(gio_dep.found(), 'GSettings support needs glib I/O library (GIO)')
+-    cdata.set('HAVE_GSETTINGS', 1)
+-  else
+-    cdata.set('HAVE_GSETTINGS', 0)
+-  endif
+-
+-  have_orcc = false
+-  orcc_args = []
+-  orc_dep = dependency('orc-0.4', version : '>= 0.4.11', required : get_option('orc'))
+-  orcc = find_program('orcc', required : get_option('orc'))
+-  if orc_dep.found() and orcc.found()
+-    have_orcc = true
+-    orcc_args = [orcc]
+-    #orcc_args = [orcc, '--include', 'glib.h']
+-    cdata.set('HAVE_ORC', 1)
+-  else
+-    cdata.set('DISABLE_ORC', 1)
+-  endif
+-
+-  samplerate_dep = dependency('samplerate', version : '>= 0.1.0', required : get_option('samplerate'))
+-  if samplerate_dep.found()
+-    cdata.set('HAVE_LIBSAMPLERATE', 1)
+-  endif
+-
+-  speex_dep = dependency('speexdsp', version : '>= 1.2', required : get_option('speex'))
+-  if speex_dep.found()
+-    cdata.set('HAVE_SPEEX', 1)
+-  endif
+-
+-  soxr_dep = dependency('soxr', version : '>= 0.1.1', required : get_option('soxr'))
+-  if soxr_dep.found()
+-    cdata.set('HAVE_SOXR', 1)
+-  endif
+-
+-  webrtc_dep = dependency('webrtc-audio-processing-1', version : '>= 1.0', required : get_option('webrtc-aec'))
+-  if webrtc_dep.found()
+-    cdata.set('HAVE_WEBRTC', 1)
+-  endif
+-
+-  systemd_dep = dependency('systemd', required : get_option('systemd'))
+-  if systemd_dep.found() and systemduserunitdir == ''
+-    systemduserunitdir = systemd_dep.get_pkgconfig_variable('systemduserunitdir')
+-  endif
+-
+-  libelogind_dep = dependency('libelogind', required : get_option('elogind'))
+-  if libelogind_dep.found()
+-    cdata.set('HAVE_SYSTEMD_LOGIN', 1)
+-  endif
++  # [android-patch] ORC 已从 Android 构建中移除，cpu-orc.c 里靠这个宏关掉 ORC 音量路径
++  cdata.set('DISABLE_ORC', 1)
+ 
+   if get_option('consolekit').enabled()
+     assert(dbus_dep.found(), 'ConsoleKit requires D-Bus support')
+   endif
+ 
+-  tcpwrap_dep = cc.find_library('wrap', required: get_option('tcpwrap'))
+-  if cc.has_header('tcpd.h') and cc.has_function('hosts_access', dependencies : tcpwrap_dep)
+-    cdata.set('HAVE_LIBWRAP', 1)
+-  endif
+-
+   if x11_dep.found()
+     xcb_dep  = dependency('xcb',  required : true, version : '>= 1.6')
+     ice_dep  = dependency('ice',  required : true)
+@@ -787,73 +678,6 @@ if get_option('daemon')
+     endif
+   endif
+ 
+-  avahi_dep = dependency('avahi-client', version : '>= 0.6.0', required : get_option('avahi'), disabler : true)
+-  if avahi_dep.found()
+-    cdata.set('HAVE_AVAHI', 1)
+-  else
+-    cdata.set('HAVE_AVAHI', 0)
+-  endif
+-
+-  sbc_dep = dependency('sbc', version : '>= 1.0', required : false)
+-
+-  bluez_dep = dependency('bluez', required : get_option('bluez5'))
+-
+-  if bluez_dep.found()
+-    assert(dbus_dep.found(), 'BlueZ requires D-Bus support')
+-    assert(sbc_dep.found(), 'BlueZ requires SBC support')
+-    cdata.set('HAVE_SBC', 1)
+-    cdata.set('HAVE_BLUEZ', 1)
+-    cdata.set('HAVE_BLUEZ_5', 1)
+-    if get_option('bluez5-native-headset')
+-      cdata.set('HAVE_BLUEZ_5_NATIVE_HEADSET', 1)
+-    endif
+-    if get_option('bluez5-ofono-headset')
+-      cdata.set('HAVE_BLUEZ_5_OFONO_HEADSET', 1)
+-    endif
+-  endif
+-
+-  jack_dep = dependency('jack', version : '>= 0.117.0', required : get_option('jack'))
+-  if jack_dep.found()
+-    cdata.set('HAVE_JACK', 1)
+-  endif
+-
+-  lirc_dep = dependency('lirc', required : get_option('lirc'))
+-  if lirc_dep.found()
+-    cdata.set('HAVE_LIRC', 1)
+-  endif
+-
+-  openssl_dep = dependency('openssl', version : '>= 0.9', required : get_option('openssl'))
+-  if openssl_dep.found()
+-    cdata.set('HAVE_OPENSSL', 1)
+-  endif
+-
+-  udev_dep = dependency('libudev', version : '>= 143', required : get_option('udev'))
+-  if udev_dep.found()
+-    cdata.set('HAVE_UDEV', 1)
+-  endif
+-
+-  if get_option('hal-compat')
+-    cdata.set('HAVE_HAL_COMPAT', 1)
+-  endif
+-
+-  gst_dep = dependency('gstreamer-1.0', version : '>= 1.14', required : get_option('gstreamer'))
+-  gstapp_dep = dependency('gstreamer-app-1.0', required : get_option('gstreamer'))
+-  gstrtp_dep = dependency('gstreamer-rtp-1.0', required : get_option('gstreamer'))
+-
+-  have_gstreamer = false
+-  if gst_dep.found() and gstapp_dep.found() and gstrtp_dep.found()
+-    assert(gio_dep.found(), 'GStreamer-based RTP needs glib I/O library (GIO)')
+-    have_gstreamer = true
+-  endif
+-
+-  bluez5_gst_dep = dependency('gstreamer-1.0', version : '>= 1.14', required : get_option('bluez5-gstreamer'))
+-  bluez5_gstapp_dep = dependency('gstreamer-app-1.0', required : get_option('bluez5-gstreamer'))
+-  have_bluez5_gstreamer = false
+-  if bluez5_gst_dep.found() and bluez5_gstapp_dep.found()
+-    have_bluez5_gstreamer = true
+-    cdata.set('HAVE_GSTLDAC', 1)
+-    cdata.set('HAVE_GSTAPTX', 1)
+-  endif
+ endif
+ 
+ # These are required for the CMake file generation
+@@ -970,16 +794,12 @@ summary = [
+   'sysconfdir:                    @0@'.format(sysconfdir),
+   'localstatedir:                 @0@'.format(localstatedir),
+   'modlibexecdir:                 @0@'.format(modlibexecdir),
+-  'alsadatadir:                   @0@'.format(alsadatadir),
+   'System Runtime Path:           @0@'.format(cdata.get_unquoted('PA_SYSTEM_RUNTIME_PATH')),
+   'System State Path:             @0@'.format(cdata.get_unquoted('PA_SYSTEM_STATE_PATH')),
+   'System Config Path:            @0@'.format(cdata.get_unquoted('PA_SYSTEM_CONFIG_PATH')),
+   'Bash completions directory:    @0@'.format(bashcompletiondir),
+   'Zsh completions directory:     @0@'.format(zshcompletiondir),
+   'Compiler:                      @0@ @1@'.format(cc.get_id(), cc.version()),
+-#  'CFLAGS:                        @0@'.format(${CFLAGS}),
+-#  'CPPFLAGS:                      @0@'.format(${CPPFLAGS}),
+-#  'LIBS:                          @0@'.format(${LIBS}),
+   '',
+   'Enable pulseaudio daemon:      @0@'.format(get_option('daemon')),
+   'Enable pulseaudio client:      @0@'.format(get_option('client')),
+@@ -988,11 +808,8 @@ summary = [
+   'Enable X11:                    @0@'.format(x11_dep.found()),
+   'Enable D-Bus:                  @0@'.format(dbus_dep.found()),
+   'Enable GLib 2:                 @0@'.format(glib_dep.found()),
+-  'Enable systemd integration:    @0@'.format(libsystemd_dep.found()),
+-  'Enable FFTW:                   @0@'.format(fftw_dep.found()),
+   'Enable IPv6:                   @0@'.format(get_option('ipv6')),
+   'Enable Gcov coverage:          @0@'.format(get_option('gcov')),
+-  'Enable Valgrind:               @0@'.format(cdata.has('HAVE_VALGRIND_MEMCHECK_H')),
+   'Enable man pages:              @0@'.format(get_option('man')),
+   'Enable unit tests:             @0@'.format(get_option('tests')),
+ ]
+@@ -1004,7 +821,6 @@ summary += [
+   '',
+   'Enable Gtk+ 3:                 @0@'.format(gtk_dep.found()),
+   'Enable Async DNS:              @0@'.format(asyncns_dep.found()),
+-  'Enable OSS Wrapper:            @0@'.format(cdata.has('HAVE_OSS_WRAPPER')),
+ ]
+ endif
+ 
+@@ -1014,35 +830,7 @@ summary += [
+   '--- Pulseaudio daemon features ---',
+   '',
+   'Safe X11 I/O errors:           @0@'.format(cdata.has('HAVE_XSETIOERROREXITHANDLER')),
+-  'Enable Avahi:                  @0@'.format(avahi_dep.found()),
+-  'Enable OSS Output:             @0@'.format(cdata.has('HAVE_OSS_OUTPUT')),
+-#  'Enable EsounD:                 @0@'.format(${ENABLE_ESOUND}),
+-  'Enable Alsa:                   @0@'.format(alsa_dep.found()),
+-  'Enable Jack:                   @0@'.format(jack_dep.found()),
+-  'Enable LIRC:                   @0@'.format(lirc_dep.found()),
+-#  'Enable CoreAudio:              @0@'.format(${ENABLE_COREAUDIO}),
+-#  'Enable Solaris:                @0@'.format(${ENABLE_SOLARIS}),
+-#  'Enable WaveOut:                @0@'.format(${ENABLE_WAVEOUT}),
+-  'Enable GSettings:              @0@'.format(gio_dep.found()),
+-  'Enable BlueZ 5:              @0@'.format(cdata.has('HAVE_BLUEZ_5')),
+-  '  Enable native headsets:    @0@'.format(cdata.has('HAVE_BLUEZ_5_NATIVE_HEADSET')),
+-  '  Enable  ofono headsets:    @0@'.format(cdata.has('HAVE_BLUEZ_5_OFONO_HEADSET')),
+-  '  Enable GStreamer based codecs: @0@'.format(have_bluez5_gstreamer),
+-  'Enable GStreamer:              @0@'.format(have_gstreamer),
+-  'Enable libsamplerate:          @0@'.format(samplerate_dep.found()),
+-  'Enable ORC:                    @0@'.format(have_orcc),
+-  'Enable Adrian echo canceller:  @0@'.format(get_option('adrian-aec')),
+-  'Enable Speex (resampler, AEC): @0@'.format(speex_dep.found()),
+-  'Enable SoXR (resampler):       @0@'.format(soxr_dep.found()),
+-  'Enable WebRTC echo canceller:  @0@'.format(webrtc_dep.found()),
+-  '',
+-  'Enable udev:                   @0@'.format(udev_dep.found()),
+-  '  Enable HAL->udev compat:     @0@'.format(get_option('hal-compat')),
+-  'Enable systemd units:          @0@'.format(systemd_dep.found()),
+-  'Enable elogind:                @0@'.format(libelogind_dep.found()),
+   'Enable ConsoleKit:             @0@'.format(not get_option('consolekit').disabled() and dbus_dep.found()),
+-  'Enable TCP Wrappers:           @0@'.format(tcpwrap_dep.found()),
+-  'Enable OpenSSL (for Airtunes): @0@'.format(openssl_dep.found()),
+   'Database:                      @0@'.format(get_option('database')),
+   'Legacy Database Entry Support: @0@'.format(get_option('legacy-database-entry-format')),
+   'module-stream-restore:',
+@@ -1051,9 +839,6 @@ summary += [
+   'System User:                   @0@'.format(cdata.get_unquoted('PA_SYSTEM_USER')),
+   'System Group:                  @0@'.format(cdata.get_unquoted('PA_SYSTEM_GROUP')),
+   'Access Group:                  @0@'.format(cdata.get_unquoted('PA_ACCESS_GROUP')),
+-#  'Enable per-user EsounD socket: @0@'.format(${ENABLE_PER_USER_ESOUND_SOCKET}),
+-#  'Force preopen:                 @0@'.format(${FORCE_PREOPEN}),
+-#  'Preopened modules:             @0@'.format(${PREOPEN_MODS}),
+ ]
+ endif
+ 
+@@ -1061,14 +846,6 @@ message('\n    '.join(summary))
+ 
+ # Sanity checks
+ 
+-if get_option('daemon') and not speex_dep.found() and not webrtc_dep.found() and not get_option('adrian-aec')
+-  error('At least one echo canceller implementation must be available!')
+-endif
+-
+-if get_option('daemon') and samplerate_dep.found()
+-  warning('Support for libsamplerate is DEPRECATED')
+-endif
+-
+ if host_machine.system() != 'windows' and not dbus_dep.found()
+   message = [
+     'You do not have D-Bus support enabled. It is strongly recommended',
+@@ -1080,23 +857,3 @@ if host_machine.system() != 'windows' and not dbus_dep.found()
+   ]
+   warning('\n' + '\n'.join(message))
+ endif
+-
+-if get_option('daemon') and host_machine.system() == 'linux' and not udev_dep.found()
+-  message = [
+-    'You do not have udev support enabled. It is strongly recommended',
+-    'that you enable udev support if your platform supports it as it is',
+-    'the primary method used to detect hardware audio devices (on Linux)',
+-    'and is thus a critical part of PulseAudio on that platform.',
+-  ]
+-  warning('\n' + '\n'.join(message))
+-endif
+-
+-if get_option('daemon') and host_machine.system() != 'windows' and not speex_dep.found()
+-  message = [
+-    'You do not have speex support enabled. It is strongly recommended',
+-    'that you enable speex support if your platform supports it as it is',
+-    'the primary method used for audio resampling and is thus a critical',
+-    'part of PulseAudio on that platform.',
+-  ]
+-  warning('\n' + '\n'.join(message))
+-endif
+diff --git a/meson_options.txt b/meson_options.txt
+index 0ab985d..83c29e0 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -48,27 +48,9 @@ option('atomic-arm-memory-barrier',
+ 
+ # Paths
+ 
+-option('padsplibdir',
+-       type : 'string',
+-       description : 'Specify location where OSS wrapper library will be installed')
+-# This one gets inserted into a shell double-quoted string, so needs to be escaped (\$LIB). Meson
+-# removes a layer of escapes when parsing the description string, so we need to double the
+-# backslashes for "meson configure" to display the right text.
+-option('pulsedsp-location',
+-       type : 'string',
+-       description : 'Specify location where OSS wrapper library will be loaded from; can use \\$LIB')
+ option('modlibexecdir',
+        type : 'string',
+        description : 'Specify location where modules will be installed')
+-option('alsadatadir',
+-       type : 'string',
+-       description : 'Directory for ALSA card profiles (defaults to ${datadir}/pulseaudio/alsa-mixer)')
+-option('systemduserunitdir',
+-       type : 'string',
+-       description : 'Directory for systemd user service files')
+-option('udevrulesdir',
+-       type : 'string',
+-       description : 'Directory for udev rules (defaults to /lib/udev/rules.d)')
+ option('bashcompletiondir',
+        type : 'string',
+        description : 'Directory for bash completion scripts ["no" disables]')
+@@ -78,105 +60,27 @@ option('zshcompletiondir',
+ 
+ # Optional features
+ 
+-option('alsa',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional ALSA support')
+ option('asyncns',
+        type : 'feature', value : 'auto',
+        description : 'Optional Async DNS support')
+-option('avahi',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional Avahi support')
+-option('bluez5',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional BlueZ 5 support')
+-option('bluez5-gstreamer',
+-       type : 'feature', value: 'auto',
+-       description : 'Optional BlueZ 5 GStreamer support')
+-option('bluez5-native-headset',
+-       type : 'boolean',
+-       description : 'Optional native headset backend support (BlueZ 5)')
+-option('bluez5-ofono-headset',
+-       type : 'boolean',
+-       description : 'Optional oFono headset backend support (BlueZ 5)')
+ option('consolekit',
+        type : 'feature', value : 'auto',
+        description : 'Optional ConsoleKit support')
+ option('dbus',
+        type : 'feature', value : 'auto',
+        description : 'Optional D-Bus support')
+-option('elogind',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional elogind support')
+-option('fftw',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional FFTW support')
+ option('glib',
+        type : 'feature', value : 'auto',
+        description : 'Optional GLib 2 support')
+-option('gsettings',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional GSettings support')
+-option('gstreamer',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional GStreamer dependency for media-related functionality')
+ option('gtk',
+        type : 'feature', value : 'auto',
+        description : 'Optional Gtk+ 3 support')
+-option('hal-compat',
+-       type : 'boolean',
+-       description : 'Optional HAL->udev transition compatibility support (needs udev)')
+ option('ipv6',
+        type : 'boolean',
+        description : 'Optional IPv6 support')
+-option('jack',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional JACK support')
+-option('lirc',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional LIRC support')
+-option('openssl',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional OpenSSL support (used for Airtunes/RAOP)')
+-option('orc',
+-       type : 'feature', value : 'auto',
+-       description : 'Optimized Inner Loop Runtime Compiler')
+-option('oss-output',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional OSS output support')
+-option('samplerate',
+-       type : 'feature', value : 'disabled',
+-       description : 'Optional libsamplerate support (DEPRECATED)')
+-option('soxr',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional SoXR support (resampling)')
+-option('speex',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional Speex support (resampling, AEC)')
+-option('systemd',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional systemd support')
+-option('tcpwrap',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional TCP wrappers support')
+-option('udev',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional udev support')
+-option('valgrind',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional Valgrind support')
+ option('x11',
+        type : 'feature', value : 'auto',
+        description : 'Optional X11 support')
+ option('enable-smoother-2',
+        type : 'boolean', value : true,
+        description : 'Use alternative time smoother implementation')
+-
+-# Echo cancellation
+-
+-option('adrian-aec',
+-       type : 'boolean',
+-       description : 'Optional Adrian\'s echo canceller')
+-option('webrtc-aec',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional WebRTC-based echo canceller')
+diff --git a/src/daemon/default.pa.in b/src/daemon/default.pa.in
+index 81dfe71..23dfa26 100755
+--- a/src/daemon/default.pa.in
++++ b/src/daemon/default.pa.in
+@@ -26,24 +26,10 @@ load-module module-device-restore
+ load-module module-stream-restore
+ load-module module-card-restore
+ 
+-### Automatically augment property information from .desktop files
+-### stored in /usr/share/application
+-load-module module-augment-properties
+-
+ ### Should be after module-*-restore but before module-*-detect
+ load-module module-switch-on-port-available
+ 
+ ### Load audio drivers statically
+-### (it's probably better to not load these drivers manually, but instead
+-### use module-udev-detect -- see below -- for doing this automatically)
+-ifelse(@HAVE_ALSA@, 1, [dnl
+-#load-module module-alsa-sink
+-#load-module module-alsa-source device=hw:1,0
+-])dnl
+-ifelse(@HAVE_OSS_OUTPUT@, 1, [dnl
+-#load-module module-oss device="/dev/dsp" sink_name=output source_name=input
+-#load-module module-oss-mmap device="/dev/dsp" sink_name=output source_name=input
+-])dnl
+ ifelse(@HAVE_WAVEOUT@, 1, [dnl
+ load-module module-waveout sink_name=output source_name=input
+ ])dnl
+@@ -52,80 +38,14 @@ ifelse(@HAVE_MKFIFO@, 1, [dnl
+ #load-module module-pipe-sink
+ ])dnl
+ 
+-### Automatically load driver modules depending on the hardware available
+-ifelse(@HAVE_UDEV@, 1, [dnl
+-.ifexists module-udev-detect@PA_SOEXT@
+-load-module module-udev-detect
+-.else
+-], @HAVE_COREAUDIO@, 1, [dnl
+-.ifexists module-coreaudio-detect@PA_SOEXT@
+-load-module module-coreaudio-detect
+-.else
+-], [dnl
+-.ifexists module-detect@PA_SOEXT@
+-])dnl
+-### Use the static hardware detection module (for systems that lack udev support)
+-load-module module-detect
+-.endif
+-ifelse(@OS_IS_FREEBSD@, 1, [dnl
+-### FreeBSD devd is used in addition to static detection (only handles hotplug)
+-.ifexists module-devd-detect@PA_SOEXT@
+-load-module module-devd-detect
+-.endif
+-])dnl
+-
+-### Automatically connect sink and source if JACK server is present
+-.ifexists module-jackdbus-detect@PA_SOEXT@
+-.nofail
+-load-module module-jackdbus-detect channels=2
+-.fail
+-.endif
+-
+-ifelse(@HAVE_BLUEZ@, 1, [dnl
+-### Automatically load driver modules for Bluetooth hardware
+-.ifexists module-bluetooth-policy@PA_SOEXT@
+-load-module module-bluetooth-policy
+-.endif
+-
+-.ifexists module-bluetooth-discover@PA_SOEXT@
+-load-module module-bluetooth-discover
+-.endif
+-])dnl
+-
+ ifelse(@HAVE_AF_UNIX@, 1, [dnl
+ ### Load several protocols
+-.ifexists module-esound-protocol-unix@PA_SOEXT@
+-load-module module-esound-protocol-unix
+-.endif
+ load-module module-native-protocol-unix
+ ])dnl
+ 
+ ### Network access (may be configured with paprefs, so leave this commented
+ ### here if you plan to use paprefs)
+-#load-module module-esound-protocol-tcp
+ #load-module module-native-protocol-tcp
+-ifelse(@HAVE_AVAHI@, 1, [dnl
+-#load-module module-zeroconf-publish
+-])dnl
+-
+-ifelse(@OS_IS_WIN32@, 0, [dnl
+-### Load the RTP receiver module (also configured via paprefs, see above)
+-#load-module module-rtp-recv
+-
+-### Load the RTP sender module (also configured via paprefs, see above)
+-#load-module module-null-sink sink_name=rtp format=s16be channels=2 rate=44100 sink_properties="device.description='RTP Multicast Sink'"
+-#load-module module-rtp-send source=rtp.monitor
+-
+-ifelse(@HAVE_GSETTINGS@, 1, [dnl
+-### Load additional modules from GSettings. This can be configured with the paprefs tool.
+-### Please keep in mind that the modules configured by paprefs might conflict with manually
+-### loaded modules.
+-.ifexists module-gsettings@PA_SOEXT@
+-.nofail
+-load-module module-gsettings
+-.fail
+-.endif
+-])dnl
+ 
+ ### Automatically restore the default sink/source when changed by the user
+ ### during runtime
+@@ -147,13 +67,6 @@ load-module module-suspend-on-idle
+ .ifexists module-console-kit@PA_SOEXT@
+ load-module module-console-kit
+ .endif
+-.ifexists module-systemd-login@PA_SOEXT@
+-load-module module-systemd-login
+-.endif
+-
+-### Enable positioned event sounds
+-load-module module-position-event-sounds
+-
+ ### Cork music/video streams when a phone stream is active
+ load-module module-role-cork
+ 
+@@ -163,7 +76,6 @@ load-module module-role-cork
+ ### loading modules and rerouting streams.
+ load-module module-filter-heuristics
+ load-module module-filter-apply
+-])dnl
+ 
+ ### Make some devices default
+ #set-default-sink output
+diff --git a/src/daemon/meson.build b/src/daemon/meson.build
+index 31e36ec..3e92c1a 100644
+--- a/src/daemon/meson.build
++++ b/src/daemon/meson.build
+@@ -31,7 +31,7 @@ executable('pulseaudio',
+   include_directories : [configinc, topinc],
+   link_args : ['-ffast-math'],
+   link_with : [libpulsecore],
+-  dependencies : [ltdl_dep, cap_dep, dbus_dep, libsystemd_dep, dl_dep, libintl_dep, platform_dep, platform_socket_dep, libpulsecommon_dep, libpulse_dep],
++  dependencies : [ltdl_dep, cap_dep, dbus_dep, dl_dep, libintl_dep, platform_dep, platform_socket_dep, libpulsecommon_dep, libpulse_dep],
+   c_args : pa_c_args,
+ )
+ 
+@@ -144,30 +144,3 @@ if dbus_dep.found()
+     install_dir : join_paths(datadir, 'dbus-1', 'system.d')
+   )
+ endif
+-
+-if systemd_dep.found()
+-  sd_user_service_conf = configuration_data()
+-  sd_user_service_conf.set('PA_BINARY', cdata.get_unquoted('PA_BINARY'))
+-  sd_user_service_conf.set('PACTL_BINARY', join_paths(bindir, 'pactl'))
+-  sd_user_service_conf.set('PA_X11_BINARY', join_paths(bindir, 'start-pulseaudio-x11'))
+-
+-  sd_user_service_file = configure_file(
+-    input : 'systemd/user/pulseaudio.service.in',
+-    output : 'pulseaudio.service',
+-    configuration : sd_user_service_conf,
+-    install : true,
+-    install_dir : systemduserunitdir,
+-  )
+-
+-  sd_user_x11_service_file = configure_file(
+-    input : 'systemd/user/pulseaudio-x11.service.in',
+-    output : 'pulseaudio-x11.service',
+-    configuration : sd_user_service_conf,
+-    install : true,
+-    install_dir : systemduserunitdir,
+-  )
+-
+-  install_data('systemd/user/pulseaudio.socket',
+-    install_dir: systemduserunitdir,
+-  )
+-endif
+diff --git a/src/daemon/system.pa.in b/src/daemon/system.pa.in
+index 795045b..371c256 100755
+--- a/src/daemon/system.pa.in
++++ b/src/daemon/system.pa.in
+@@ -24,32 +24,7 @@ load-module module-device-restore
+ load-module module-stream-restore
+ load-module module-card-restore
+ 
+-### Automatically load driver modules depending on the hardware available
+-ifelse(@HAVE_UDEV@, 1, [dnl
+-.ifexists module-udev-detect@PA_SOEXT@
+-load-module module-udev-detect
+-.else
+-], @HAVE_COREAUDIO@, 1, [dnl
+-.ifexists module-coreaudio-detect@PA_SOEXT@
+-load-module module-coreaudio-detect
+-.else
+-], [dnl
+-.ifexists module-detect@PA_SOEXT@
+-])dnl
+-### Use the static hardware detection module (for systems that lack udev/hal support)
+-load-module module-detect
+-.endif
+-ifelse(@OS_IS_FREEBSD@, 1, [dnl
+-### FreeBSD devd is used in addition to static detection (only handles hotplug)
+-.ifexists module-devd-detect@PA_SOEXT@
+-load-module module-devd-detect
+-.endif
+-])dnl
+-
+ ### Load several protocols
+-.ifexists module-esound-protocol-unix@PA_SOEXT@
+-load-module module-esound-protocol-unix
+-.endif
+ load-module module-native-protocol-unix
+ 
+ ### Automatically restore the default sink/source when changed by the user
+@@ -64,9 +39,6 @@ load-module module-always-sink
+ ### Automatically suspend sinks/sources that become idle for too long
+ load-module module-suspend-on-idle
+ 
+-### Enable positioned event sounds
+-load-module module-position-event-sounds
+-
+ ### Allow including a system.pa.d directory, which if present, can be used
+ ### for additional configuration snippets.
+ ### Note that those snippet files must have a .pa file extension, not .conf
+diff --git a/src/meson.build b/src/meson.build
+index 2069d28..3f67fe7 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -208,7 +208,7 @@ else
+     install_dir : privlibdir,
+     dependencies : [
+       libm_dep, thread_dep, dl_dep, shm_dep, iconv_dep, sndfile_dep, dbus_dep,
+-      x11_dep, libsystemd_dep, glib_dep.partial_dependency(compile_args: true),
++      x11_dep, glib_dep.partial_dependency(compile_args: true),
+       gtk_dep.partial_dependency(compile_args: true), asyncns_dep, libintl_dep,
+       platform_dep, platform_socket_dep, execinfo_dep, libatomic_ops_dep,
+     ],
+diff --git a/src/modules/meson.build b/src/modules/meson.build
+index 8b658f4..3b5646b 100644
+--- a/src/modules/meson.build
++++ b/src/modules/meson.build
+@@ -1,7 +1,3 @@
+-if host_machine.system() != 'windows'
+-  subdir('rtp')
+-endif
+-
+ # module name, sources, [headers, extra flags, extra deps, extra libs]
+ # [android-patch] NDK sysroot 里自带 libaaudio.so（API 26+）
+ aaudio_dep = cc.find_library('aaudio', required : true)
+@@ -10,7 +6,6 @@ all_modules = [
+   [ 'module-allow-passthrough', 'module-allow-passthrough.c' ],
+   [ 'module-always-sink', 'module-always-sink.c' ],
+   [ 'module-always-source', 'module-always-source.c' ],
+-  [ 'module-augment-properties', 'module-augment-properties.c' ],
+   [ 'module-card-restore', 'module-card-restore.c' ],
+   [ 'module-cli', 'module-cli.c', [], [], [], libcli ],
+   [ 'module-cli-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_CLI', '-DUSE_TCP_SOCKETS'], [], libprotocol_cli ],
+@@ -18,7 +13,6 @@ all_modules = [
+   [ 'module-combine', 'module-combine.c' ],
+   [ 'module-combine-sink', 'module-combine-sink.c', [], [], [libatomic_ops_dep] ],
+   [ 'module-default-device-restore', 'module-default-device-restore.c', [], [], [], libprotocol_native ],
+-  [ 'module-detect', 'module-detect.c' ],
+   [ 'module-device-manager', 'module-device-manager.c', [], [], [], libprotocol_native ],
+   [ 'module-device-restore', 'module-device-restore.c', [], [], [dbus_dep], libprotocol_native ],
+ #  [ 'module-esound-compat-spawnfd', 'module-esound-compat-spawnfd.c' ],
+@@ -31,7 +25,6 @@ all_modules = [
+   [ 'module-http-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_HTTP', '-DUSE_TCP_SOCKETS'], [], libprotocol_http ],
+   [ 'module-http-protocol-unix', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_HTTP', '-DUSE_UNIX_SOCKETS'], [], libprotocol_http ],
+   [ 'module-intended-roles', 'module-intended-roles.c' ],
+-  [ 'module-ladspa-sink', 'module-ladspa-sink.c', 'ladspa.h', ['-DLADSPA_PATH=' + join_paths(libdir, 'ladspa') + ':/usr/local/lib/ladspa:/usr/lib/ladspa:/usr/local/lib64/ladspa:/usr/lib64/ladspa'], [dbus_dep, libm_dep, ltdl_dep] ],
+   [ 'module-loopback', 'module-loopback.c' ],
+   [ 'module-match', 'module-match.c' ],
+   [ 'module-native-protocol-fd', 'module-native-protocol-fd.c', [], [], [], libprotocol_native ],
+@@ -42,7 +35,6 @@ all_modules = [
+   [ 'module-aaudio-sink', 'module-aaudio-sink.c', [], [], [aaudio_dep] ],
+   [ 'module-aaudio-mmap-sink', 'module-aaudio-mmap-sink.c', [], [], [aaudio_dep] ],
+   [ 'module-null-source', 'module-null-source.c' ],
+-  [ 'module-position-event-sounds', 'module-position-event-sounds.c' ],
+   [ 'module-remap-sink', 'module-remap-sink.c' ],
+   [ 'module-remap-source', 'module-remap-source.c' ],
+   [ 'module-rescue-streams', 'module-rescue-streams.c' ],
+@@ -57,10 +49,6 @@ all_modules = [
+   [ 'module-suspend-on-idle', 'module-suspend-on-idle.c' ],
+   [ 'module-switch-on-connect', 'module-switch-on-connect.c' ],
+   [ 'module-switch-on-port-available', 'module-switch-on-port-available.c' ],
+-  [ 'module-tunnel-sink', ['module-tunnel.c', 'restart-module.c'], [], ['-DTUNNEL_SINK=1'], [x11_dep] ],
+-  [ 'module-tunnel-sink-new', ['module-tunnel-sink-new.c', 'restart-module.c'] ],
+-  [ 'module-tunnel-source', ['module-tunnel.c', 'restart-module.c'], [], [], [x11_dep] ],
+-  [ 'module-tunnel-source-new', ['module-tunnel-source-new.c', 'restart-module.c'] ],
+   [ 'module-virtual-sink', 'module-virtual-sink.c' ],
+   [ 'module-virtual-source', 'module-virtual-source.c' ],
+   [ 'module-volume-restore', 'module-volume-restore.c' ],
+@@ -74,13 +62,6 @@ if host_machine.system() == 'windows'
+   ]
+ endif
+ 
+-if host_machine.system() != 'windows'
+-  all_modules += [
+-    [ 'module-rtp-recv', 'rtp/module-rtp-recv.c', [], [], [libatomic_ops_dep], librtp ],
+-    [ 'module-rtp-send', 'rtp/module-rtp-send.c' , [], [], [], librtp ],
+-  ]
+-endif
+-
+ if host_machine.system() == 'darwin'
+   bonjour_dep = dependency('appleframeworks', modules : ['CoreFoundation'])
+   coreaudio_dep = dependency('appleframeworks', modules : ['CoreAudio'])
+@@ -93,19 +74,6 @@ endif
+ 
+ # Modules enabled by headers
+ 
+-if cc.has_header('linux/input.h')
+-  all_modules += [
+-    [ 'module-mmkbd-evdev', 'module-mmkbd-evdev.c' ],
+-  ]
+-endif
+-
+-if cdata.has('HAVE_OSS_OUTPUT')
+-  subdir('oss')
+-  all_modules += [
+-    [ 'module-oss', 'oss/module-oss.c', [], [], [], liboss_util ],
+-  ]
+-endif
+-
+ if cc.has_function('mkfifo')
+   all_modules += [
+     [ 'module-pipe-sink', 'module-pipe-sink.c' ],
+@@ -115,32 +83,6 @@ endif
+ 
+ # Modules enabled by dependencies
+ 
+-if alsa_dep.found()
+-  subdir('alsa')
+-  all_modules += [
+-    [ 'module-alsa-card', 'alsa/module-alsa-card.c', [], [], [alsa_dep, libm_dep], libalsa_util ],
+-    [ 'module-alsa-sink', 'alsa/module-alsa-sink.c', [], [], [alsa_dep, libm_dep], libalsa_util ],
+-    [ 'module-alsa-source', 'alsa/module-alsa-source.c', [], [], [alsa_dep, libm_dep], libalsa_util ],
+-  ]
+-endif
+-
+-if avahi_dep.found()
+-  all_modules += [
+-    [ 'module-zeroconf-discover', 'module-zeroconf-discover.c', [], [], [avahi_dep], libavahi_wrap ],
+-    [ 'module-zeroconf-publish', 'module-zeroconf-publish.c', [], [], [avahi_dep, dbus_dep], [libavahi_wrap, libprotocol_native] ],
+-  ]
+-endif
+-
+-if cdata.has('HAVE_BLUEZ_5')
+-  subdir('bluetooth')
+-  all_modules += [
+-    [ 'module-bluetooth-discover', 'bluetooth/module-bluetooth-discover.c' ],
+-    [ 'module-bluetooth-policy', 'bluetooth/module-bluetooth-policy.c', [], [], [dbus_dep] ],
+-    [ 'module-bluez5-device', 'bluetooth/module-bluez5-device.c', [], [], [], libbluez5_util ],
+-    [ 'module-bluez5-discover', 'bluetooth/module-bluez5-discover.c', [], [], [dbus_dep], libbluez5_util ],
+-  ]
+-endif
+-
+ if dbus_dep.found()
+   all_modules += [
+     [ 'module-dbus-protocol',
+@@ -167,77 +109,6 @@ if dbus_dep.found()
+   endif
+ endif
+ 
+-if fftw_dep.found()
+-  all_modules += [
+-    [ 'module-virtual-surround-sink', 'module-virtual-surround-sink.c', [], [], [fftw_dep, libm_dep] ],
+-  ]
+-endif
+-
+-if dbus_dep.found() and fftw_dep.found()
+-  all_modules += [
+-    [ 'module-equalizer-sink', 'module-equalizer-sink.c', [], [], [dbus_dep, fftw_dep, libm_dep] ],
+-  ]
+-endif
+-
+-if get_option('gsettings').enabled() and glib_dep.found() and gio_dep.found()
+-  subdir('gsettings')
+-  all_modules += [
+-    [ 'module-gsettings',
+-      [ 'gsettings/module-gsettings.c', 'stdin-util.c', 'stdin-util.h' ],
+-      [], ['-DPA_GSETTINGS_HELPER="' + join_paths(pulselibexecdir, 'gsettings-helper') + '"'] ]
+-  ]
+-endif
+-
+-if jack_dep.found()
+-  all_modules += [
+-    [ 'module-jack-sink', 'jack/module-jack-sink.c', [], [], [jack_dep] ],
+-    [ 'module-jack-source', 'jack/module-jack-source.c', [], [], [jack_dep] ],
+-  ]
+-  if dbus_dep.found()
+-    all_modules += [
+-      [ 'module-jackdbus-detect', 'jack/module-jackdbus-detect.c', [], [], [dbus_dep] ],
+-    ]
+-  endif
+-endif
+-
+-if lirc_dep.found()
+-  all_modules += [
+-    [ 'module-lirc', 'module-lirc.c', [], [], [lirc_dep] ],
+-  ]
+-endif
+-
+-if openssl_dep.found()
+-  if host_machine.system() != 'windows'
+-    subdir('raop')
+-    all_modules += [
+-      [ 'module-raop-sink', 'raop/module-raop-sink.c', [], [], [], libraop ],
+-    ]
+-  endif
+-
+-  if avahi_dep.found()
+-    all_modules += [
+-      [ 'module-raop-discover', 'raop/module-raop-discover.c', [], [], [avahi_dep], libavahi_wrap ],
+-    ]
+-  endif
+-endif
+-
+-if libsystemd_dep.found() or libelogind_dep.found()
+-  all_modules += [
+-    [ 'module-systemd-login', 'module-systemd-login.c', [], [], [libsystemd_dep, libelogind_dep] ],
+-  ]
+-endif
+-
+-if udev_dep.found()
+-  all_modules += [ [ 'module-udev-detect', 'module-udev-detect.c', [], [], [udev_dep] ] ]
+-  if get_option('hal-compat')
+-    all_modules += [ [ 'module-hal-detect', 'module-hal-detect-compat.c' ] ]
+-  endif
+-endif
+-
+-if host_machine.system() == 'freebsd'
+-  all_modules += [ [ 'module-devd-detect', 'module-devd-detect.c', [], [], [] ] ]
+-endif
+-
+ if x11_dep.found()
+   all_modules += [
+     [ 'module-x11-bell', 'x11/module-x11-bell.c', [], [], [x11_dep] ],
+@@ -247,64 +118,6 @@ if x11_dep.found()
+   ]
+ endif
+ 
+-# Module echo-cancel is quite modular itself and requires a section of its own
+-
+-module_echo_cancel_sources = [
+-  'echo-cancel/echo-cancel.h',
+-  'echo-cancel/module-echo-cancel.c',
+-  'echo-cancel/null.c',
+-]
+-module_echo_cancel_orc_sources = []
+-module_echo_cancel_flags = []
+-module_echo_cancel_deps = [libatomic_ops_dep]
+-module_echo_cancel_libs = []
+-
+-if get_option('adrian-aec')
+-  module_echo_cancel_sources += [
+-    'echo-cancel/adrian.c', 'echo-cancel/adrian.h',
+-    'echo-cancel/adrian-aec.c', 'echo-cancel/adrian-aec.h',
+-  ]
+-  module_echo_cancel_flags += ['-DHAVE_ADRIAN_EC=1']
+-  module_echo_cancel_deps += [libm_dep]
+-
+-  if have_orcc
+-    orcsrc = 'adrian-aec'
+-    orc_h = custom_target(orcsrc + '-orc-gen.h',
+-      input : join_paths('echo-cancel', orcsrc + '.orc'),
+-      output : orcsrc + '-orc-gen.h',
+-      command : orcc_args + ['--header', '-o', '@OUTPUT@', '@INPUT@']
+-    )
+-    orc_c = custom_target(orcsrc + '-orc-gen.c',
+-      input : join_paths('echo-cancel', orcsrc + '.orc'),
+-      output : orcsrc + '-orc-gen.c',
+-      command : orcc_args + ['--implementation', '-o', '@OUTPUT@', '@INPUT@']
+-    )
+-    module_echo_cancel_orc_sources += [orc_c, orc_h]
+-    module_echo_cancel_deps += [orc_dep]
+-  endif
+-
+-endif
+-
+-if speex_dep.found()
+-  module_echo_cancel_sources += ['echo-cancel/speex.c']
+-  module_echo_cancel_deps += [speex_dep]
+-endif
+-
+-if webrtc_dep.found()
+-  subdir('echo-cancel')
+-  module_echo_cancel_libs += [libwebrtc_util]
+-endif
+-
+-all_modules += [
+-  [ 'module-echo-cancel',
+-    module_echo_cancel_sources + module_echo_cancel_orc_sources,
+-    [],
+-    module_echo_cancel_flags,
+-    module_echo_cancel_deps,
+-    module_echo_cancel_libs,
+-  ]
+-]
+-
+ # Generate a shared module object for each modules
+ 
+ # FIXME: Not all modules actually have a dep in modlibexecdir
+diff --git a/src/pulsecore/meson.build b/src/pulsecore/meson.build
+index b37fec4..70bf3f1 100644
+--- a/src/pulsecore/meson.build
++++ b/src/pulsecore/meson.build
+@@ -135,18 +135,6 @@ if dbus_dep.found()
+   ]
+ endif
+ 
+-if samplerate_dep.found()
+-  libpulsecore_sources += ['resampler/libsamplerate.c']
+-endif
+-
+-if soxr_dep.found()
+-  libpulsecore_sources += ['resampler/soxr.c']
+-endif
+-
+-if speex_dep.found()
+-  libpulsecore_sources += ['resampler/speex.c']
+-endif
+-
+ if x11_dep.found()
+   libpulsecore_sources += ['x11wrap.c']
+   libpulsecore_headers += ['x11wrap.h']
+@@ -154,22 +142,6 @@ endif
+ 
+ orc_sources = []
+ orc_headers = []
+-if have_orcc
+-  orcsrc = 'svolume'
+-  orc_h = custom_target(orcsrc + '-orc-gen.h',
+-    input : orcsrc + '.orc',
+-    output : orcsrc + '-orc-gen.h',
+-    command : orcc_args + ['--header', '-o', '@OUTPUT@', '@INPUT@']
+-  )
+-  orc_c = custom_target(orcsrc + '-orc-gen.c',
+-    input : orcsrc + '.orc',
+-    output : orcsrc + '-orc-gen.c',
+-    command : orcc_args + ['--implementation', '-o', '@OUTPUT@', '@INPUT@']
+-  )
+-  orc_sources = [orc_c, 'svolume_orc.c']
+-  orc_headers = [orc_h]
+-endif
+-
+ # FIXME: walk through dependencies and add files
+ 
+ # FIXME: SIMD support (ORC)
+@@ -224,7 +196,7 @@ libpulsecore = shared_library('pulsecore-' + pa_version_major_minor,
+   install_rpath : privlibdir,
+   install_dir : privlibdir,
+   link_with : libpulsecore_simd_lib,
+-  dependencies : [libm_dep, libpulsecommon_dep, ltdl_dep, shm_dep, sndfile_dep, database_dep, dbus_dep, libatomic_ops_dep, orc_dep, samplerate_dep, soxr_dep, speex_dep, x11_dep, libsystemd_dep, libintl_dep, platform_dep, tcpwrap_dep, platform_socket_dep,],
++  dependencies : [libm_dep, libpulsecommon_dep, ltdl_dep, shm_dep, sndfile_dep, database_dep, dbus_dep, libatomic_ops_dep, x11_dep, libintl_dep, platform_dep, platform_socket_dep],
+   implicit_include_directories : false)
+ 
+ libpulsecore_dep = declare_dependency(link_with: libpulsecore)
+@@ -232,19 +204,6 @@ libpulsecore_dep = declare_dependency(link_with: libpulsecore)
+ # Internal libraries for modules
+ # TODO: understand 'c_args' and 'dependencies' better, maybe we can remove some
+ 
+-libavahi_wrap = shared_library('avahi-wrap',
+-  'avahi-wrap.c',
+-  'avahi-wrap.h',
+-  c_args : [pa_c_args, server_c_args, database_c_args],
+-  link_args : [nodelete_link_args],
+-  include_directories : [configinc, topinc],
+-  dependencies : [libpulse_dep, libpulsecommon_dep, libpulsecore_dep, avahi_dep],
+-  implicit_include_directories : false, # pulsecore/poll.h <vs> /usr/include/poll.h
+-  install : true,
+-  install_rpath : privlibdir,
+-  install_dir : modlibexecdir,
+-)
+-
+ libcli = shared_library('cli',
+   'cli.c',
+   'cli.h',
+diff --git a/src/utils/meson.build b/src/utils/meson.build
+index 8496d0b..2f00796 100644
+--- a/src/utils/meson.build
++++ b/src/utils/meson.build
+@@ -73,9 +73,6 @@ if get_option('daemon')
+     )
+   endif
+ 
+-  if dbus_dep.found() and fftw_dep.found()
+-    install_data('qpaeq', install_dir : bindir)
+-  endif
+ endif
+ 
+ if get_option('client')
+@@ -95,31 +92,5 @@ if get_option('client')
+     )
+   endif
+ 
+-  if cdata.has('HAVE_OSS_WRAPPER')
+-    libpulsecommon_sources = [
+-      'padsp.c',
+-    ]
+-
+-    libpulsedsp = shared_library('pulsedsp',
+-      libpulsecommon_sources,
+-      install: true,
+-      install_dir : padsplibdir,
+-      install_rpath : privlibdir,
+-      include_directories : [configinc, topinc],
+-      link_with : [libpulsecommon, libpulse],
+-      link_args : [nodelete_link_args],
+-      dependencies: [thread_dep, dl_dep],
+-      c_args : [pa_c_args, '-Wno-nonnull-compare']
+-    )
+-
+-    configure_file(
+-      input : 'padsp.in',
+-      output : 'padsp',
+-      configuration : cdata,
+-      install : true,
+-      install_dir : bindir,
+-    )
+-  endif
+-
+   install_data('pa-info', install_dir : bindir)
+ endif

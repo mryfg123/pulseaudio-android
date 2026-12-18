@@ -1,0 +1,2715 @@
+diff --git a/meson.build b/meson.build
+index ba3d01d..f965533 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1,17 +1,15 @@
++# [android-patch] 版本号写死为 <上游版本>-android，不再调用 git-version-gen 去猜：
++# 原本它读 .tarball-version 或跑 git describe，会带上 -<提交数>-g<sha>/-dirty 这类
++# 构建与仓库信息。这里直接给固定字符串，后缀只保留 -android。
+ project('pulseaudio', 'c',
+-        version : run_command(find_program('git-version-gen'), join_paths(meson.current_source_dir(), '.tarball-version'), check : false).stdout().strip(),
++        version : '17.0-android',
+         meson_version : '>= 0.50.0',
+         default_options : [ 'c_std=gnu11', 'cpp_std=c++17' ]
+         )
+ 
+-if not meson.is_subproject()
+-  meson.add_dist_script('scripts/save-tarball-version.sh', meson.project_version())
+-endif
+-
+ pa_version_str = meson.project_version()
+-# For tarballs, the first split will do nothing, but for builds in git, we
+-# split out suffixes when there are commits since the last tag
+-# (e.g.: v11.99.1-3-gad14bdb24 -> v11.99.1)
++# [android-patch] pa_version_str 形如 17.0-android：取 '-' 前的部分做数字版本，
++# 库名/头文件版本仍是 17.0，PACKAGE_VERSION 才带 -android 后缀
+ version_split = pa_version_str.split('-')[0].split('.')
+ pa_version_major = version_split[0].split('v')[0]
+ pa_version_minor = version_split[1]
+@@ -79,11 +77,6 @@ if host_machine.system() == 'windows'
+   privlibdir = bindir
+ endif
+ 
+-alsadatadir = get_option('alsadatadir')
+-if alsadatadir == ''
+-  alsadatadir = join_paths(datadir, 'pulseaudio', 'alsa-mixer')
+-endif
+-
+ pkgconfigdir = join_paths(libdir, 'pkgconfig')
+ pulselibexecdir = join_paths(libexecdir, 'pulse')
+ pulsesysconfdir = join_paths(sysconfdir, 'pulse')
+@@ -98,25 +91,6 @@ if host_machine.system() == 'windows'
+   modlibexecdir = bindir
+ endif
+ 
+-padsplibdir = get_option('padsplibdir')
+-if padsplibdir == ''
+-  padsplibdir = privlibdir
+-endif
+-
+-pulsedsp_location = get_option('pulsedsp-location')
+-if pulsedsp_location == ''
+-  pulsedsp_location = join_paths(prefix, padsplibdir)
+-endif
+-
+-systemduserunitdir = get_option('systemduserunitdir')
+-# the default value is set below
+-
+-udevrulesdir = get_option('udevrulesdir')
+-if udevrulesdir == ''
+-  # absolute path, otherwise meson prepends the prefix
+-  udevrulesdir = '/lib/udev/rules.d'
+-endif
+-
+ vapidir = join_paths(datadir, 'vala', 'vapi')
+ 
+ bashcompletiondir = get_option('bashcompletiondir')
+@@ -168,11 +142,14 @@ cdata.set_quoted('PA_SYSTEM_USER', get_option('system_user'))
+ cdata.set_quoted('PA_SYSTEM_GROUP', get_option('system_group'))
+ cdata.set_quoted('PA_ACCESS_GROUP', get_option('access_group'))
+ cdata.set_quoted('PA_CFLAGS', 'Not yet supported on meson')
+-cdata.set_quoted('PA_ALSA_DATA_DIR', alsadatadir)
+ cdata.set_quoted('DESKTOPFILEDIR', join_paths(datadir, 'applications'))
+ cdata.set_quoted('PULSE_LOCALEDIR', localedir)
+ cdata.set_quoted('GETTEXT_PACKAGE', 'pulseaudio')
+-cdata.set('ENABLE_NLS', 1)
++# [android-patch] bionic 没有 GNU gettext（无 libintl.h），Android 上关闭 NLS，
++# i18n.h 会退化成恒等宏，_() 直接返回原字符串。
++if host_machine.system() != 'android'
++  cdata.set('ENABLE_NLS', 1)
++endif
+ cdata.set('top_srcdir', meson.source_root())
+ 
+ # Platform specifics
+@@ -269,16 +246,19 @@ check_headers = [
+ ]
+ 
+ foreach h : check_headers
++  # [android-patch] bionic 的 execinfo.h 只在 __INTRODUCED_IN(33) 之后才声明
++  # backtrace()；bionic 的 sys/capability.h 是 Android 自己的 capget/capset API，
++  # 并没有 libcap 的 cap_t / cap_init。两者都会让 log.c、caps.c 编不过。
++  if host_machine.system() == 'android' and (h == 'execinfo.h' or h == 'sys/capability.h')
++    continue
++  endif
++
+   if cc.has_header(h)
+     define = 'HAVE_' + h.underscorify().to_upper()
+     cdata.set(define, 1)
+   endif
+ endforeach
+ 
+-if cc.has_header('valgrind/memcheck.h', required: get_option('valgrind'))
+-  cdata.set('HAVE_VALGRIND_MEMCHECK_H', 1)
+-endif
+-
+ # FIXME: move this to the above set
+ if host_machine.system() != 'windows'
+   if cc.has_header('pthread.h')
+@@ -286,7 +266,8 @@ if host_machine.system() != 'windows'
+   endif
+ endif
+ 
+-if cc.has_header_symbol('pthread.h', 'PTHREAD_PRIO_INHERIT')
++# [android-patch] bionic 不支持 PTHREAD_PRIO_INHERIT / pthread_mutexattr_setprotocol
++if host_machine.system() != 'android' and cc.has_header_symbol('pthread.h', 'PTHREAD_PRIO_INHERIT')
+   cdata.set('HAVE_PTHREAD_PRIO_INHERIT', 1)
+ endif
+ 
+@@ -381,7 +362,12 @@ if cc.has_function('dgettext')
+     libintl_dep = cc.find_library('intl')
+   endif
+ else
+-  libintl_dep = cc.find_library('intl')
++  # [android-patch] 上游这里是无条件 required:true 的 find_library('intl')，
++  # bionic 上必然 configure 失败。
++  libintl_dep = cc.find_library('intl', required : false)
++  if not libintl_dep.found()
++    libintl_dep = []
++  endif
+ endif
+ 
+ # Symbols
+@@ -445,6 +431,14 @@ if get_option('gcov')
+   add_project_link_arguments('--coverage', language: ['c', 'cpp'])
+ endif
+ 
++# [android-patch] libpulse 的 version script（src/pulse/map-file）里列了
++# pa_glib_mainloop_* 和 pa_simple_*，在 -Dglib=disabled 时这些符号并不存在，
++# lld 会报 "version script assignment ... failed: symbol not defined"。
++# --undefined-version 允许版本脚本引用未定义的符号（只影响链接期校验）。
++if host_machine.system() == 'android'
++  add_project_link_arguments('-Wl,--undefined-version', language : 'c')
++endif
++
+ # Core Dependencies
+ 
+ libm_dep = cc.find_library('m', required : true)
+@@ -614,29 +608,8 @@ endif
+ 
+ sndfile_dep = dependency('sndfile', version : '>= 1.0.20')
+ 
+-libsystemd_dep = dependency('libsystemd', required : get_option('systemd'))
+-if libsystemd_dep.found()
+-  cdata.set('HAVE_SYSTEMD_DAEMON', 1)
+-  cdata.set('HAVE_SYSTEMD_LOGIN', 1)
+-  cdata.set('HAVE_SYSTEMD_JOURNAL', 1)
+-endif
+-
+ x11_dep = dependency('x11-xcb', required : get_option('x11'))
+ 
+-# OSS support
+-if cc.has_header('sys/soundcard.h', required: get_option('oss-output'))
+-  # OSS output via daemon module-detect
+-  cdata.set('HAVE_OSS_OUTPUT', 1)
+-  # OSS wrapper
+-  cdata.set('HAVE_OSS_WRAPPER', 1)
+-  cdata.set('PULSEDSP_LOCATION', pulsedsp_location)
+-endif
+-
+-fftw_dep = dependency('fftw3f', required : get_option('fftw'))
+-if fftw_dep.found()
+-  cdata.set('HAVE_FFTW', 1)
+-endif
+-
+ # Client library dependencies
+ 
+ if get_option('client')
+@@ -685,72 +658,13 @@ if get_option('daemon')
+     cdata.set('USE_SMOOTHER_2', 1)
+   endif
+ 
+-  alsa_dep = dependency('alsa', version : '>= 1.0.24', required : get_option('alsa'))
+-  if alsa_dep.found()
+-    cdata.set('HAVE_ALSA', 1)
+-    cdata.set('HAVE_ALSA_UCM', 1)
+-  endif
+-
+-  gio_dep = dependency('gio-2.0', version : '>= 2.26.0', required : false)
+-  if get_option('gsettings').enabled()
+-    assert(gio_dep.found(), 'GSettings support needs glib I/O library (GIO)')
+-    cdata.set('HAVE_GSETTINGS', 1)
+-  else
+-    cdata.set('HAVE_GSETTINGS', 0)
+-  endif
+-
+-  have_orcc = false
+-  orcc_args = []
+-  orc_dep = dependency('orc-0.4', version : '>= 0.4.11', required : get_option('orc'))
+-  orcc = find_program('orcc', required : get_option('orc'))
+-  if orc_dep.found() and orcc.found()
+-    have_orcc = true
+-    orcc_args = [orcc]
+-    #orcc_args = [orcc, '--include', 'glib.h']
+-    cdata.set('HAVE_ORC', 1)
+-  else
+-    cdata.set('DISABLE_ORC', 1)
+-  endif
+-
+-  samplerate_dep = dependency('samplerate', version : '>= 0.1.0', required : get_option('samplerate'))
+-  if samplerate_dep.found()
+-    cdata.set('HAVE_LIBSAMPLERATE', 1)
+-  endif
+-
+-  speex_dep = dependency('speexdsp', version : '>= 1.2', required : get_option('speex'))
+-  if speex_dep.found()
+-    cdata.set('HAVE_SPEEX', 1)
+-  endif
+-
+-  soxr_dep = dependency('soxr', version : '>= 0.1.1', required : get_option('soxr'))
+-  if soxr_dep.found()
+-    cdata.set('HAVE_SOXR', 1)
+-  endif
+-
+-  webrtc_dep = dependency('webrtc-audio-processing-1', version : '>= 1.0', required : get_option('webrtc-aec'))
+-  if webrtc_dep.found()
+-    cdata.set('HAVE_WEBRTC', 1)
+-  endif
+-
+-  systemd_dep = dependency('systemd', required : get_option('systemd'))
+-  if systemd_dep.found() and systemduserunitdir == ''
+-    systemduserunitdir = systemd_dep.get_pkgconfig_variable('systemduserunitdir')
+-  endif
+-
+-  libelogind_dep = dependency('libelogind', required : get_option('elogind'))
+-  if libelogind_dep.found()
+-    cdata.set('HAVE_SYSTEMD_LOGIN', 1)
+-  endif
++  # [android-patch] ORC 已从 Android 构建中移除，cpu-orc.c 里靠这个宏关掉 ORC 音量路径
++  cdata.set('DISABLE_ORC', 1)
+ 
+   if get_option('consolekit').enabled()
+     assert(dbus_dep.found(), 'ConsoleKit requires D-Bus support')
+   endif
+ 
+-  tcpwrap_dep = cc.find_library('wrap', required: get_option('tcpwrap'))
+-  if cc.has_header('tcpd.h') and cc.has_function('hosts_access', dependencies : tcpwrap_dep)
+-    cdata.set('HAVE_LIBWRAP', 1)
+-  endif
+-
+   if x11_dep.found()
+     xcb_dep  = dependency('xcb',  required : true, version : '>= 1.6')
+     ice_dep  = dependency('ice',  required : true)
+@@ -762,73 +676,6 @@ if get_option('daemon')
+     endif
+   endif
+ 
+-  avahi_dep = dependency('avahi-client', version : '>= 0.6.0', required : get_option('avahi'), disabler : true)
+-  if avahi_dep.found()
+-    cdata.set('HAVE_AVAHI', 1)
+-  else
+-    cdata.set('HAVE_AVAHI', 0)
+-  endif
+-
+-  sbc_dep = dependency('sbc', version : '>= 1.0', required : false)
+-
+-  bluez_dep = dependency('bluez', required : get_option('bluez5'))
+-
+-  if bluez_dep.found()
+-    assert(dbus_dep.found(), 'BlueZ requires D-Bus support')
+-    assert(sbc_dep.found(), 'BlueZ requires SBC support')
+-    cdata.set('HAVE_SBC', 1)
+-    cdata.set('HAVE_BLUEZ', 1)
+-    cdata.set('HAVE_BLUEZ_5', 1)
+-    if get_option('bluez5-native-headset')
+-      cdata.set('HAVE_BLUEZ_5_NATIVE_HEADSET', 1)
+-    endif
+-    if get_option('bluez5-ofono-headset')
+-      cdata.set('HAVE_BLUEZ_5_OFONO_HEADSET', 1)
+-    endif
+-  endif
+-
+-  jack_dep = dependency('jack', version : '>= 0.117.0', required : get_option('jack'))
+-  if jack_dep.found()
+-    cdata.set('HAVE_JACK', 1)
+-  endif
+-
+-  lirc_dep = dependency('lirc', required : get_option('lirc'))
+-  if lirc_dep.found()
+-    cdata.set('HAVE_LIRC', 1)
+-  endif
+-
+-  openssl_dep = dependency('openssl', version : '>= 0.9', required : get_option('openssl'))
+-  if openssl_dep.found()
+-    cdata.set('HAVE_OPENSSL', 1)
+-  endif
+-
+-  udev_dep = dependency('libudev', version : '>= 143', required : get_option('udev'))
+-  if udev_dep.found()
+-    cdata.set('HAVE_UDEV', 1)
+-  endif
+-
+-  if get_option('hal-compat')
+-    cdata.set('HAVE_HAL_COMPAT', 1)
+-  endif
+-
+-  gst_dep = dependency('gstreamer-1.0', version : '>= 1.14', required : get_option('gstreamer'))
+-  gstapp_dep = dependency('gstreamer-app-1.0', required : get_option('gstreamer'))
+-  gstrtp_dep = dependency('gstreamer-rtp-1.0', required : get_option('gstreamer'))
+-
+-  have_gstreamer = false
+-  if gst_dep.found() and gstapp_dep.found() and gstrtp_dep.found()
+-    assert(gio_dep.found(), 'GStreamer-based RTP needs glib I/O library (GIO)')
+-    have_gstreamer = true
+-  endif
+-
+-  bluez5_gst_dep = dependency('gstreamer-1.0', version : '>= 1.14', required : get_option('bluez5-gstreamer'))
+-  bluez5_gstapp_dep = dependency('gstreamer-app-1.0', required : get_option('bluez5-gstreamer'))
+-  have_bluez5_gstreamer = false
+-  if bluez5_gst_dep.found() and bluez5_gstapp_dep.found()
+-    have_bluez5_gstreamer = true
+-    cdata.set('HAVE_GSTLDAC', 1)
+-    cdata.set('HAVE_GSTAPTX', 1)
+-  endif
+ endif
+ 
+ # These are required for the CMake file generation
+@@ -945,16 +792,12 @@ summary = [
+   'sysconfdir:                    @0@'.format(sysconfdir),
+   'localstatedir:                 @0@'.format(localstatedir),
+   'modlibexecdir:                 @0@'.format(modlibexecdir),
+-  'alsadatadir:                   @0@'.format(alsadatadir),
+   'System Runtime Path:           @0@'.format(cdata.get_unquoted('PA_SYSTEM_RUNTIME_PATH')),
+   'System State Path:             @0@'.format(cdata.get_unquoted('PA_SYSTEM_STATE_PATH')),
+   'System Config Path:            @0@'.format(cdata.get_unquoted('PA_SYSTEM_CONFIG_PATH')),
+   'Bash completions directory:    @0@'.format(bashcompletiondir),
+   'Zsh completions directory:     @0@'.format(zshcompletiondir),
+   'Compiler:                      @0@ @1@'.format(cc.get_id(), cc.version()),
+-#  'CFLAGS:                        @0@'.format(${CFLAGS}),
+-#  'CPPFLAGS:                      @0@'.format(${CPPFLAGS}),
+-#  'LIBS:                          @0@'.format(${LIBS}),
+   '',
+   'Enable pulseaudio daemon:      @0@'.format(get_option('daemon')),
+   'Enable pulseaudio client:      @0@'.format(get_option('client')),
+@@ -963,11 +806,8 @@ summary = [
+   'Enable X11:                    @0@'.format(x11_dep.found()),
+   'Enable D-Bus:                  @0@'.format(dbus_dep.found()),
+   'Enable GLib 2:                 @0@'.format(glib_dep.found()),
+-  'Enable systemd integration:    @0@'.format(libsystemd_dep.found()),
+-  'Enable FFTW:                   @0@'.format(fftw_dep.found()),
+   'Enable IPv6:                   @0@'.format(get_option('ipv6')),
+   'Enable Gcov coverage:          @0@'.format(get_option('gcov')),
+-  'Enable Valgrind:               @0@'.format(cdata.has('HAVE_VALGRIND_MEMCHECK_H')),
+   'Enable man pages:              @0@'.format(get_option('man')),
+   'Enable unit tests:             @0@'.format(get_option('tests')),
+ ]
+@@ -979,7 +819,6 @@ summary += [
+   '',
+   'Enable Gtk+ 3:                 @0@'.format(gtk_dep.found()),
+   'Enable Async DNS:              @0@'.format(asyncns_dep.found()),
+-  'Enable OSS Wrapper:            @0@'.format(cdata.has('HAVE_OSS_WRAPPER')),
+ ]
+ endif
+ 
+@@ -989,35 +828,7 @@ summary += [
+   '--- Pulseaudio daemon features ---',
+   '',
+   'Safe X11 I/O errors:           @0@'.format(cdata.has('HAVE_XSETIOERROREXITHANDLER')),
+-  'Enable Avahi:                  @0@'.format(avahi_dep.found()),
+-  'Enable OSS Output:             @0@'.format(cdata.has('HAVE_OSS_OUTPUT')),
+-#  'Enable EsounD:                 @0@'.format(${ENABLE_ESOUND}),
+-  'Enable Alsa:                   @0@'.format(alsa_dep.found()),
+-  'Enable Jack:                   @0@'.format(jack_dep.found()),
+-  'Enable LIRC:                   @0@'.format(lirc_dep.found()),
+-#  'Enable CoreAudio:              @0@'.format(${ENABLE_COREAUDIO}),
+-#  'Enable Solaris:                @0@'.format(${ENABLE_SOLARIS}),
+-#  'Enable WaveOut:                @0@'.format(${ENABLE_WAVEOUT}),
+-  'Enable GSettings:              @0@'.format(gio_dep.found()),
+-  'Enable BlueZ 5:              @0@'.format(cdata.has('HAVE_BLUEZ_5')),
+-  '  Enable native headsets:    @0@'.format(cdata.has('HAVE_BLUEZ_5_NATIVE_HEADSET')),
+-  '  Enable  ofono headsets:    @0@'.format(cdata.has('HAVE_BLUEZ_5_OFONO_HEADSET')),
+-  '  Enable GStreamer based codecs: @0@'.format(have_bluez5_gstreamer),
+-  'Enable GStreamer:              @0@'.format(have_gstreamer),
+-  'Enable libsamplerate:          @0@'.format(samplerate_dep.found()),
+-  'Enable ORC:                    @0@'.format(have_orcc),
+-  'Enable Adrian echo canceller:  @0@'.format(get_option('adrian-aec')),
+-  'Enable Speex (resampler, AEC): @0@'.format(speex_dep.found()),
+-  'Enable SoXR (resampler):       @0@'.format(soxr_dep.found()),
+-  'Enable WebRTC echo canceller:  @0@'.format(webrtc_dep.found()),
+-  '',
+-  'Enable udev:                   @0@'.format(udev_dep.found()),
+-  '  Enable HAL->udev compat:     @0@'.format(get_option('hal-compat')),
+-  'Enable systemd units:          @0@'.format(systemd_dep.found()),
+-  'Enable elogind:                @0@'.format(libelogind_dep.found()),
+   'Enable ConsoleKit:             @0@'.format(not get_option('consolekit').disabled() and dbus_dep.found()),
+-  'Enable TCP Wrappers:           @0@'.format(tcpwrap_dep.found()),
+-  'Enable OpenSSL (for Airtunes): @0@'.format(openssl_dep.found()),
+   'Database:                      @0@'.format(get_option('database')),
+   'Legacy Database Entry Support: @0@'.format(get_option('legacy-database-entry-format')),
+   'module-stream-restore:',
+@@ -1026,9 +837,6 @@ summary += [
+   'System User:                   @0@'.format(cdata.get_unquoted('PA_SYSTEM_USER')),
+   'System Group:                  @0@'.format(cdata.get_unquoted('PA_SYSTEM_GROUP')),
+   'Access Group:                  @0@'.format(cdata.get_unquoted('PA_ACCESS_GROUP')),
+-#  'Enable per-user EsounD socket: @0@'.format(${ENABLE_PER_USER_ESOUND_SOCKET}),
+-#  'Force preopen:                 @0@'.format(${FORCE_PREOPEN}),
+-#  'Preopened modules:             @0@'.format(${PREOPEN_MODS}),
+ ]
+ endif
+ 
+@@ -1036,14 +844,6 @@ message('\n    '.join(summary))
+ 
+ # Sanity checks
+ 
+-if get_option('daemon') and not speex_dep.found() and not webrtc_dep.found() and not get_option('adrian-aec')
+-  error('At least one echo canceller implementation must be available!')
+-endif
+-
+-if get_option('daemon') and samplerate_dep.found()
+-  warning('Support for libsamplerate is DEPRECATED')
+-endif
+-
+ if host_machine.system() != 'windows' and not dbus_dep.found()
+   message = [
+     'You do not have D-Bus support enabled. It is strongly recommended',
+@@ -1055,23 +855,3 @@ if host_machine.system() != 'windows' and not dbus_dep.found()
+   ]
+   warning('\n' + '\n'.join(message))
+ endif
+-
+-if get_option('daemon') and host_machine.system() == 'linux' and not udev_dep.found()
+-  message = [
+-    'You do not have udev support enabled. It is strongly recommended',
+-    'that you enable udev support if your platform supports it as it is',
+-    'the primary method used to detect hardware audio devices (on Linux)',
+-    'and is thus a critical part of PulseAudio on that platform.',
+-  ]
+-  warning('\n' + '\n'.join(message))
+-endif
+-
+-if get_option('daemon') and host_machine.system() != 'windows' and not speex_dep.found()
+-  message = [
+-    'You do not have speex support enabled. It is strongly recommended',
+-    'that you enable speex support if your platform supports it as it is',
+-    'the primary method used for audio resampling and is thus a critical',
+-    'part of PulseAudio on that platform.',
+-  ]
+-  warning('\n' + '\n'.join(message))
+-endif
+diff --git a/meson_options.txt b/meson_options.txt
+index 0ab985d..83c29e0 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -48,27 +48,9 @@ option('atomic-arm-memory-barrier',
+ 
+ # Paths
+ 
+-option('padsplibdir',
+-       type : 'string',
+-       description : 'Specify location where OSS wrapper library will be installed')
+-# This one gets inserted into a shell double-quoted string, so needs to be escaped (\$LIB). Meson
+-# removes a layer of escapes when parsing the description string, so we need to double the
+-# backslashes for "meson configure" to display the right text.
+-option('pulsedsp-location',
+-       type : 'string',
+-       description : 'Specify location where OSS wrapper library will be loaded from; can use \\$LIB')
+ option('modlibexecdir',
+        type : 'string',
+        description : 'Specify location where modules will be installed')
+-option('alsadatadir',
+-       type : 'string',
+-       description : 'Directory for ALSA card profiles (defaults to ${datadir}/pulseaudio/alsa-mixer)')
+-option('systemduserunitdir',
+-       type : 'string',
+-       description : 'Directory for systemd user service files')
+-option('udevrulesdir',
+-       type : 'string',
+-       description : 'Directory for udev rules (defaults to /lib/udev/rules.d)')
+ option('bashcompletiondir',
+        type : 'string',
+        description : 'Directory for bash completion scripts ["no" disables]')
+@@ -78,105 +60,27 @@ option('zshcompletiondir',
+ 
+ # Optional features
+ 
+-option('alsa',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional ALSA support')
+ option('asyncns',
+        type : 'feature', value : 'auto',
+        description : 'Optional Async DNS support')
+-option('avahi',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional Avahi support')
+-option('bluez5',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional BlueZ 5 support')
+-option('bluez5-gstreamer',
+-       type : 'feature', value: 'auto',
+-       description : 'Optional BlueZ 5 GStreamer support')
+-option('bluez5-native-headset',
+-       type : 'boolean',
+-       description : 'Optional native headset backend support (BlueZ 5)')
+-option('bluez5-ofono-headset',
+-       type : 'boolean',
+-       description : 'Optional oFono headset backend support (BlueZ 5)')
+ option('consolekit',
+        type : 'feature', value : 'auto',
+        description : 'Optional ConsoleKit support')
+ option('dbus',
+        type : 'feature', value : 'auto',
+        description : 'Optional D-Bus support')
+-option('elogind',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional elogind support')
+-option('fftw',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional FFTW support')
+ option('glib',
+        type : 'feature', value : 'auto',
+        description : 'Optional GLib 2 support')
+-option('gsettings',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional GSettings support')
+-option('gstreamer',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional GStreamer dependency for media-related functionality')
+ option('gtk',
+        type : 'feature', value : 'auto',
+        description : 'Optional Gtk+ 3 support')
+-option('hal-compat',
+-       type : 'boolean',
+-       description : 'Optional HAL->udev transition compatibility support (needs udev)')
+ option('ipv6',
+        type : 'boolean',
+        description : 'Optional IPv6 support')
+-option('jack',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional JACK support')
+-option('lirc',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional LIRC support')
+-option('openssl',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional OpenSSL support (used for Airtunes/RAOP)')
+-option('orc',
+-       type : 'feature', value : 'auto',
+-       description : 'Optimized Inner Loop Runtime Compiler')
+-option('oss-output',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional OSS output support')
+-option('samplerate',
+-       type : 'feature', value : 'disabled',
+-       description : 'Optional libsamplerate support (DEPRECATED)')
+-option('soxr',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional SoXR support (resampling)')
+-option('speex',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional Speex support (resampling, AEC)')
+-option('systemd',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional systemd support')
+-option('tcpwrap',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional TCP wrappers support')
+-option('udev',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional udev support')
+-option('valgrind',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional Valgrind support')
+ option('x11',
+        type : 'feature', value : 'auto',
+        description : 'Optional X11 support')
+ option('enable-smoother-2',
+        type : 'boolean', value : true,
+        description : 'Use alternative time smoother implementation')
+-
+-# Echo cancellation
+-
+-option('adrian-aec',
+-       type : 'boolean',
+-       description : 'Optional Adrian\'s echo canceller')
+-option('webrtc-aec',
+-       type : 'feature', value : 'auto',
+-       description : 'Optional WebRTC-based echo canceller')
+diff --git a/src/daemon/default.pa.in b/src/daemon/default.pa.in
+index 81dfe71..23dfa26 100755
+--- a/src/daemon/default.pa.in
++++ b/src/daemon/default.pa.in
+@@ -26,24 +26,10 @@ load-module module-device-restore
+ load-module module-stream-restore
+ load-module module-card-restore
+ 
+-### Automatically augment property information from .desktop files
+-### stored in /usr/share/application
+-load-module module-augment-properties
+-
+ ### Should be after module-*-restore but before module-*-detect
+ load-module module-switch-on-port-available
+ 
+ ### Load audio drivers statically
+-### (it's probably better to not load these drivers manually, but instead
+-### use module-udev-detect -- see below -- for doing this automatically)
+-ifelse(@HAVE_ALSA@, 1, [dnl
+-#load-module module-alsa-sink
+-#load-module module-alsa-source device=hw:1,0
+-])dnl
+-ifelse(@HAVE_OSS_OUTPUT@, 1, [dnl
+-#load-module module-oss device="/dev/dsp" sink_name=output source_name=input
+-#load-module module-oss-mmap device="/dev/dsp" sink_name=output source_name=input
+-])dnl
+ ifelse(@HAVE_WAVEOUT@, 1, [dnl
+ load-module module-waveout sink_name=output source_name=input
+ ])dnl
+@@ -52,80 +38,14 @@ ifelse(@HAVE_MKFIFO@, 1, [dnl
+ #load-module module-pipe-sink
+ ])dnl
+ 
+-### Automatically load driver modules depending on the hardware available
+-ifelse(@HAVE_UDEV@, 1, [dnl
+-.ifexists module-udev-detect@PA_SOEXT@
+-load-module module-udev-detect
+-.else
+-], @HAVE_COREAUDIO@, 1, [dnl
+-.ifexists module-coreaudio-detect@PA_SOEXT@
+-load-module module-coreaudio-detect
+-.else
+-], [dnl
+-.ifexists module-detect@PA_SOEXT@
+-])dnl
+-### Use the static hardware detection module (for systems that lack udev support)
+-load-module module-detect
+-.endif
+-ifelse(@OS_IS_FREEBSD@, 1, [dnl
+-### FreeBSD devd is used in addition to static detection (only handles hotplug)
+-.ifexists module-devd-detect@PA_SOEXT@
+-load-module module-devd-detect
+-.endif
+-])dnl
+-
+-### Automatically connect sink and source if JACK server is present
+-.ifexists module-jackdbus-detect@PA_SOEXT@
+-.nofail
+-load-module module-jackdbus-detect channels=2
+-.fail
+-.endif
+-
+-ifelse(@HAVE_BLUEZ@, 1, [dnl
+-### Automatically load driver modules for Bluetooth hardware
+-.ifexists module-bluetooth-policy@PA_SOEXT@
+-load-module module-bluetooth-policy
+-.endif
+-
+-.ifexists module-bluetooth-discover@PA_SOEXT@
+-load-module module-bluetooth-discover
+-.endif
+-])dnl
+-
+ ifelse(@HAVE_AF_UNIX@, 1, [dnl
+ ### Load several protocols
+-.ifexists module-esound-protocol-unix@PA_SOEXT@
+-load-module module-esound-protocol-unix
+-.endif
+ load-module module-native-protocol-unix
+ ])dnl
+ 
+ ### Network access (may be configured with paprefs, so leave this commented
+ ### here if you plan to use paprefs)
+-#load-module module-esound-protocol-tcp
+ #load-module module-native-protocol-tcp
+-ifelse(@HAVE_AVAHI@, 1, [dnl
+-#load-module module-zeroconf-publish
+-])dnl
+-
+-ifelse(@OS_IS_WIN32@, 0, [dnl
+-### Load the RTP receiver module (also configured via paprefs, see above)
+-#load-module module-rtp-recv
+-
+-### Load the RTP sender module (also configured via paprefs, see above)
+-#load-module module-null-sink sink_name=rtp format=s16be channels=2 rate=44100 sink_properties="device.description='RTP Multicast Sink'"
+-#load-module module-rtp-send source=rtp.monitor
+-
+-ifelse(@HAVE_GSETTINGS@, 1, [dnl
+-### Load additional modules from GSettings. This can be configured with the paprefs tool.
+-### Please keep in mind that the modules configured by paprefs might conflict with manually
+-### loaded modules.
+-.ifexists module-gsettings@PA_SOEXT@
+-.nofail
+-load-module module-gsettings
+-.fail
+-.endif
+-])dnl
+ 
+ ### Automatically restore the default sink/source when changed by the user
+ ### during runtime
+@@ -147,13 +67,6 @@ load-module module-suspend-on-idle
+ .ifexists module-console-kit@PA_SOEXT@
+ load-module module-console-kit
+ .endif
+-.ifexists module-systemd-login@PA_SOEXT@
+-load-module module-systemd-login
+-.endif
+-
+-### Enable positioned event sounds
+-load-module module-position-event-sounds
+-
+ ### Cork music/video streams when a phone stream is active
+ load-module module-role-cork
+ 
+@@ -163,7 +76,6 @@ load-module module-role-cork
+ ### loading modules and rerouting streams.
+ load-module module-filter-heuristics
+ load-module module-filter-apply
+-])dnl
+ 
+ ### Make some devices default
+ #set-default-sink output
+diff --git a/src/daemon/meson.build b/src/daemon/meson.build
+index 31e36ec..3e92c1a 100644
+--- a/src/daemon/meson.build
++++ b/src/daemon/meson.build
+@@ -31,7 +31,7 @@ executable('pulseaudio',
+   include_directories : [configinc, topinc],
+   link_args : ['-ffast-math'],
+   link_with : [libpulsecore],
+-  dependencies : [ltdl_dep, cap_dep, dbus_dep, libsystemd_dep, dl_dep, libintl_dep, platform_dep, platform_socket_dep, libpulsecommon_dep, libpulse_dep],
++  dependencies : [ltdl_dep, cap_dep, dbus_dep, dl_dep, libintl_dep, platform_dep, platform_socket_dep, libpulsecommon_dep, libpulse_dep],
+   c_args : pa_c_args,
+ )
+ 
+@@ -144,30 +144,3 @@ if dbus_dep.found()
+     install_dir : join_paths(datadir, 'dbus-1', 'system.d')
+   )
+ endif
+-
+-if systemd_dep.found()
+-  sd_user_service_conf = configuration_data()
+-  sd_user_service_conf.set('PA_BINARY', cdata.get_unquoted('PA_BINARY'))
+-  sd_user_service_conf.set('PACTL_BINARY', join_paths(bindir, 'pactl'))
+-  sd_user_service_conf.set('PA_X11_BINARY', join_paths(bindir, 'start-pulseaudio-x11'))
+-
+-  sd_user_service_file = configure_file(
+-    input : 'systemd/user/pulseaudio.service.in',
+-    output : 'pulseaudio.service',
+-    configuration : sd_user_service_conf,
+-    install : true,
+-    install_dir : systemduserunitdir,
+-  )
+-
+-  sd_user_x11_service_file = configure_file(
+-    input : 'systemd/user/pulseaudio-x11.service.in',
+-    output : 'pulseaudio-x11.service',
+-    configuration : sd_user_service_conf,
+-    install : true,
+-    install_dir : systemduserunitdir,
+-  )
+-
+-  install_data('systemd/user/pulseaudio.socket',
+-    install_dir: systemduserunitdir,
+-  )
+-endif
+diff --git a/src/daemon/system.pa.in b/src/daemon/system.pa.in
+index 795045b..371c256 100755
+--- a/src/daemon/system.pa.in
++++ b/src/daemon/system.pa.in
+@@ -24,32 +24,7 @@ load-module module-device-restore
+ load-module module-stream-restore
+ load-module module-card-restore
+ 
+-### Automatically load driver modules depending on the hardware available
+-ifelse(@HAVE_UDEV@, 1, [dnl
+-.ifexists module-udev-detect@PA_SOEXT@
+-load-module module-udev-detect
+-.else
+-], @HAVE_COREAUDIO@, 1, [dnl
+-.ifexists module-coreaudio-detect@PA_SOEXT@
+-load-module module-coreaudio-detect
+-.else
+-], [dnl
+-.ifexists module-detect@PA_SOEXT@
+-])dnl
+-### Use the static hardware detection module (for systems that lack udev/hal support)
+-load-module module-detect
+-.endif
+-ifelse(@OS_IS_FREEBSD@, 1, [dnl
+-### FreeBSD devd is used in addition to static detection (only handles hotplug)
+-.ifexists module-devd-detect@PA_SOEXT@
+-load-module module-devd-detect
+-.endif
+-])dnl
+-
+ ### Load several protocols
+-.ifexists module-esound-protocol-unix@PA_SOEXT@
+-load-module module-esound-protocol-unix
+-.endif
+ load-module module-native-protocol-unix
+ 
+ ### Automatically restore the default sink/source when changed by the user
+@@ -64,9 +39,6 @@ load-module module-always-sink
+ ### Automatically suspend sinks/sources that become idle for too long
+ load-module module-suspend-on-idle
+ 
+-### Enable positioned event sounds
+-load-module module-position-event-sounds
+-
+ ### Allow including a system.pa.d directory, which if present, can be used
+ ### for additional configuration snippets.
+ ### Note that those snippet files must have a .pa file extension, not .conf
+diff --git a/src/meson.build b/src/meson.build
+index 2069d28..3f67fe7 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -208,7 +208,7 @@ else
+     install_dir : privlibdir,
+     dependencies : [
+       libm_dep, thread_dep, dl_dep, shm_dep, iconv_dep, sndfile_dep, dbus_dep,
+-      x11_dep, libsystemd_dep, glib_dep.partial_dependency(compile_args: true),
++      x11_dep, glib_dep.partial_dependency(compile_args: true),
+       gtk_dep.partial_dependency(compile_args: true), asyncns_dep, libintl_dep,
+       platform_dep, platform_socket_dep, execinfo_dep, libatomic_ops_dep,
+     ],
+diff --git a/src/modules/meson.build b/src/modules/meson.build
+index 3636ce0..3b5646b 100644
+--- a/src/modules/meson.build
++++ b/src/modules/meson.build
+@@ -1,13 +1,11 @@
+-if host_machine.system() != 'windows'
+-  subdir('rtp')
+-endif
+-
+ # module name, sources, [headers, extra flags, extra deps, extra libs]
++# [android-patch] NDK sysroot 里自带 libaaudio.so（API 26+）
++aaudio_dep = cc.find_library('aaudio', required : true)
++
+ all_modules = [
+   [ 'module-allow-passthrough', 'module-allow-passthrough.c' ],
+   [ 'module-always-sink', 'module-always-sink.c' ],
+   [ 'module-always-source', 'module-always-source.c' ],
+-  [ 'module-augment-properties', 'module-augment-properties.c' ],
+   [ 'module-card-restore', 'module-card-restore.c' ],
+   [ 'module-cli', 'module-cli.c', [], [], [], libcli ],
+   [ 'module-cli-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_CLI', '-DUSE_TCP_SOCKETS'], [], libprotocol_cli ],
+@@ -15,7 +13,6 @@ all_modules = [
+   [ 'module-combine', 'module-combine.c' ],
+   [ 'module-combine-sink', 'module-combine-sink.c', [], [], [libatomic_ops_dep] ],
+   [ 'module-default-device-restore', 'module-default-device-restore.c', [], [], [], libprotocol_native ],
+-  [ 'module-detect', 'module-detect.c' ],
+   [ 'module-device-manager', 'module-device-manager.c', [], [], [], libprotocol_native ],
+   [ 'module-device-restore', 'module-device-restore.c', [], [], [dbus_dep], libprotocol_native ],
+ #  [ 'module-esound-compat-spawnfd', 'module-esound-compat-spawnfd.c' ],
+@@ -28,15 +25,16 @@ all_modules = [
+   [ 'module-http-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_HTTP', '-DUSE_TCP_SOCKETS'], [], libprotocol_http ],
+   [ 'module-http-protocol-unix', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_HTTP', '-DUSE_UNIX_SOCKETS'], [], libprotocol_http ],
+   [ 'module-intended-roles', 'module-intended-roles.c' ],
+-  [ 'module-ladspa-sink', 'module-ladspa-sink.c', 'ladspa.h', ['-DLADSPA_PATH=' + join_paths(libdir, 'ladspa') + ':/usr/local/lib/ladspa:/usr/lib/ladspa:/usr/local/lib64/ladspa:/usr/lib64/ladspa'], [dbus_dep, libm_dep, ltdl_dep] ],
+   [ 'module-loopback', 'module-loopback.c' ],
+   [ 'module-match', 'module-match.c' ],
+   [ 'module-native-protocol-fd', 'module-native-protocol-fd.c', [], [], [], libprotocol_native ],
+   [ 'module-native-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_TCP_SOCKETS'], [], libprotocol_native ],
+   [ 'module-native-protocol-unix', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_UNIX_SOCKETS'], [], libprotocol_native ],
+   [ 'module-null-sink', 'module-null-sink.c' ],
++  # [android-patch] 两个 AAudio sink：普通（阻塞写）与高级（mmap / 共享缓冲零拷贝）
++  [ 'module-aaudio-sink', 'module-aaudio-sink.c', [], [], [aaudio_dep] ],
++  [ 'module-aaudio-mmap-sink', 'module-aaudio-mmap-sink.c', [], [], [aaudio_dep] ],
+   [ 'module-null-source', 'module-null-source.c' ],
+-  [ 'module-position-event-sounds', 'module-position-event-sounds.c' ],
+   [ 'module-remap-sink', 'module-remap-sink.c' ],
+   [ 'module-remap-source', 'module-remap-source.c' ],
+   [ 'module-rescue-streams', 'module-rescue-streams.c' ],
+@@ -51,10 +49,6 @@ all_modules = [
+   [ 'module-suspend-on-idle', 'module-suspend-on-idle.c' ],
+   [ 'module-switch-on-connect', 'module-switch-on-connect.c' ],
+   [ 'module-switch-on-port-available', 'module-switch-on-port-available.c' ],
+-  [ 'module-tunnel-sink', ['module-tunnel.c', 'restart-module.c'], [], ['-DTUNNEL_SINK=1'], [x11_dep] ],
+-  [ 'module-tunnel-sink-new', ['module-tunnel-sink-new.c', 'restart-module.c'] ],
+-  [ 'module-tunnel-source', ['module-tunnel.c', 'restart-module.c'], [], [], [x11_dep] ],
+-  [ 'module-tunnel-source-new', ['module-tunnel-source-new.c', 'restart-module.c'] ],
+   [ 'module-virtual-sink', 'module-virtual-sink.c' ],
+   [ 'module-virtual-source', 'module-virtual-source.c' ],
+   [ 'module-volume-restore', 'module-volume-restore.c' ],
+@@ -68,13 +62,6 @@ if host_machine.system() == 'windows'
+   ]
+ endif
+ 
+-if host_machine.system() != 'windows'
+-  all_modules += [
+-    [ 'module-rtp-recv', 'rtp/module-rtp-recv.c', [], [], [libatomic_ops_dep], librtp ],
+-    [ 'module-rtp-send', 'rtp/module-rtp-send.c' , [], [], [], librtp ],
+-  ]
+-endif
+-
+ if host_machine.system() == 'darwin'
+   bonjour_dep = dependency('appleframeworks', modules : ['CoreFoundation'])
+   coreaudio_dep = dependency('appleframeworks', modules : ['CoreAudio'])
+@@ -87,19 +74,6 @@ endif
+ 
+ # Modules enabled by headers
+ 
+-if cc.has_header('linux/input.h')
+-  all_modules += [
+-    [ 'module-mmkbd-evdev', 'module-mmkbd-evdev.c' ],
+-  ]
+-endif
+-
+-if cdata.has('HAVE_OSS_OUTPUT')
+-  subdir('oss')
+-  all_modules += [
+-    [ 'module-oss', 'oss/module-oss.c', [], [], [], liboss_util ],
+-  ]
+-endif
+-
+ if cc.has_function('mkfifo')
+   all_modules += [
+     [ 'module-pipe-sink', 'module-pipe-sink.c' ],
+@@ -109,32 +83,6 @@ endif
+ 
+ # Modules enabled by dependencies
+ 
+-if alsa_dep.found()
+-  subdir('alsa')
+-  all_modules += [
+-    [ 'module-alsa-card', 'alsa/module-alsa-card.c', [], [], [alsa_dep, libm_dep], libalsa_util ],
+-    [ 'module-alsa-sink', 'alsa/module-alsa-sink.c', [], [], [alsa_dep, libm_dep], libalsa_util ],
+-    [ 'module-alsa-source', 'alsa/module-alsa-source.c', [], [], [alsa_dep, libm_dep], libalsa_util ],
+-  ]
+-endif
+-
+-if avahi_dep.found()
+-  all_modules += [
+-    [ 'module-zeroconf-discover', 'module-zeroconf-discover.c', [], [], [avahi_dep], libavahi_wrap ],
+-    [ 'module-zeroconf-publish', 'module-zeroconf-publish.c', [], [], [avahi_dep, dbus_dep], [libavahi_wrap, libprotocol_native] ],
+-  ]
+-endif
+-
+-if cdata.has('HAVE_BLUEZ_5')
+-  subdir('bluetooth')
+-  all_modules += [
+-    [ 'module-bluetooth-discover', 'bluetooth/module-bluetooth-discover.c' ],
+-    [ 'module-bluetooth-policy', 'bluetooth/module-bluetooth-policy.c', [], [], [dbus_dep] ],
+-    [ 'module-bluez5-device', 'bluetooth/module-bluez5-device.c', [], [], [], libbluez5_util ],
+-    [ 'module-bluez5-discover', 'bluetooth/module-bluez5-discover.c', [], [], [dbus_dep], libbluez5_util ],
+-  ]
+-endif
+-
+ if dbus_dep.found()
+   all_modules += [
+     [ 'module-dbus-protocol',
+@@ -161,77 +109,6 @@ if dbus_dep.found()
+   endif
+ endif
+ 
+-if fftw_dep.found()
+-  all_modules += [
+-    [ 'module-virtual-surround-sink', 'module-virtual-surround-sink.c', [], [], [fftw_dep, libm_dep] ],
+-  ]
+-endif
+-
+-if dbus_dep.found() and fftw_dep.found()
+-  all_modules += [
+-    [ 'module-equalizer-sink', 'module-equalizer-sink.c', [], [], [dbus_dep, fftw_dep, libm_dep] ],
+-  ]
+-endif
+-
+-if get_option('gsettings').enabled() and glib_dep.found() and gio_dep.found()
+-  subdir('gsettings')
+-  all_modules += [
+-    [ 'module-gsettings',
+-      [ 'gsettings/module-gsettings.c', 'stdin-util.c', 'stdin-util.h' ],
+-      [], ['-DPA_GSETTINGS_HELPER="' + join_paths(pulselibexecdir, 'gsettings-helper') + '"'] ]
+-  ]
+-endif
+-
+-if jack_dep.found()
+-  all_modules += [
+-    [ 'module-jack-sink', 'jack/module-jack-sink.c', [], [], [jack_dep] ],
+-    [ 'module-jack-source', 'jack/module-jack-source.c', [], [], [jack_dep] ],
+-  ]
+-  if dbus_dep.found()
+-    all_modules += [
+-      [ 'module-jackdbus-detect', 'jack/module-jackdbus-detect.c', [], [], [dbus_dep] ],
+-    ]
+-  endif
+-endif
+-
+-if lirc_dep.found()
+-  all_modules += [
+-    [ 'module-lirc', 'module-lirc.c', [], [], [lirc_dep] ],
+-  ]
+-endif
+-
+-if openssl_dep.found()
+-  if host_machine.system() != 'windows'
+-    subdir('raop')
+-    all_modules += [
+-      [ 'module-raop-sink', 'raop/module-raop-sink.c', [], [], [], libraop ],
+-    ]
+-  endif
+-
+-  if avahi_dep.found()
+-    all_modules += [
+-      [ 'module-raop-discover', 'raop/module-raop-discover.c', [], [], [avahi_dep], libavahi_wrap ],
+-    ]
+-  endif
+-endif
+-
+-if libsystemd_dep.found() or libelogind_dep.found()
+-  all_modules += [
+-    [ 'module-systemd-login', 'module-systemd-login.c', [], [], [libsystemd_dep, libelogind_dep] ],
+-  ]
+-endif
+-
+-if udev_dep.found()
+-  all_modules += [ [ 'module-udev-detect', 'module-udev-detect.c', [], [], [udev_dep] ] ]
+-  if get_option('hal-compat')
+-    all_modules += [ [ 'module-hal-detect', 'module-hal-detect-compat.c' ] ]
+-  endif
+-endif
+-
+-if host_machine.system() == 'freebsd'
+-  all_modules += [ [ 'module-devd-detect', 'module-devd-detect.c', [], [], [] ] ]
+-endif
+-
+ if x11_dep.found()
+   all_modules += [
+     [ 'module-x11-bell', 'x11/module-x11-bell.c', [], [], [x11_dep] ],
+@@ -241,64 +118,6 @@ if x11_dep.found()
+   ]
+ endif
+ 
+-# Module echo-cancel is quite modular itself and requires a section of its own
+-
+-module_echo_cancel_sources = [
+-  'echo-cancel/echo-cancel.h',
+-  'echo-cancel/module-echo-cancel.c',
+-  'echo-cancel/null.c',
+-]
+-module_echo_cancel_orc_sources = []
+-module_echo_cancel_flags = []
+-module_echo_cancel_deps = [libatomic_ops_dep]
+-module_echo_cancel_libs = []
+-
+-if get_option('adrian-aec')
+-  module_echo_cancel_sources += [
+-    'echo-cancel/adrian.c', 'echo-cancel/adrian.h',
+-    'echo-cancel/adrian-aec.c', 'echo-cancel/adrian-aec.h',
+-  ]
+-  module_echo_cancel_flags += ['-DHAVE_ADRIAN_EC=1']
+-  module_echo_cancel_deps += [libm_dep]
+-
+-  if have_orcc
+-    orcsrc = 'adrian-aec'
+-    orc_h = custom_target(orcsrc + '-orc-gen.h',
+-      input : join_paths('echo-cancel', orcsrc + '.orc'),
+-      output : orcsrc + '-orc-gen.h',
+-      command : orcc_args + ['--header', '-o', '@OUTPUT@', '@INPUT@']
+-    )
+-    orc_c = custom_target(orcsrc + '-orc-gen.c',
+-      input : join_paths('echo-cancel', orcsrc + '.orc'),
+-      output : orcsrc + '-orc-gen.c',
+-      command : orcc_args + ['--implementation', '-o', '@OUTPUT@', '@INPUT@']
+-    )
+-    module_echo_cancel_orc_sources += [orc_c, orc_h]
+-    module_echo_cancel_deps += [orc_dep]
+-  endif
+-
+-endif
+-
+-if speex_dep.found()
+-  module_echo_cancel_sources += ['echo-cancel/speex.c']
+-  module_echo_cancel_deps += [speex_dep]
+-endif
+-
+-if webrtc_dep.found()
+-  subdir('echo-cancel')
+-  module_echo_cancel_libs += [libwebrtc_util]
+-endif
+-
+-all_modules += [
+-  [ 'module-echo-cancel',
+-    module_echo_cancel_sources + module_echo_cancel_orc_sources,
+-    [],
+-    module_echo_cancel_flags,
+-    module_echo_cancel_deps,
+-    module_echo_cancel_libs,
+-  ]
+-]
+-
+ # Generate a shared module object for each modules
+ 
+ # FIXME: Not all modules actually have a dep in modlibexecdir
+diff --git a/src/modules/module-aaudio-mmap-sink.c b/src/modules/module-aaudio-mmap-sink.c
+new file mode 100644
+index 0000000..6f94163
+--- /dev/null
++++ b/src/modules/module-aaudio-mmap-sink.c
+@@ -0,0 +1,557 @@
++/*
++ * module-aaudio-mmap-sink.c  —— 高级模式：共享缓冲 / 零拷贝 AAudio sink
++ *
++ * 配套模块：
++ *   module-aaudio-sink.c        普通模式：RT 线程 pa_sink_render() + AAudioStream_write()，
++ *                              有一次拷贝，线程模型与 module-null-sink 一致。
++ *   本文件（mmap / shared buffer）  注册 data callback，把 AAudio 底层 buffer 用
++ *                              pa_memblock_new_fixed() 包成 memchunk，PA 直接渲染进去，
++ *                              回调线程用 pa_asyncmsgq_send() 同步等待，零拷贝。
++ *
++ * 说明：
++ *   1. 渲染核心逻辑（process_render / data_callback 的零拷贝投递 / 拉流参数 /
++ *      latency 计算 / suspend-resume 策略）一律保持原样，未做改动。
++ *   2. 本版本只修三件事：
++ *      a) pa__done() 的销毁顺序：先摘 sink → 停 AAudio 并等其真正 STOPPED →
++ *         再停 RT 线程 → 最后才 close 流、拆资源、丢 sink；
++ *      b) 加一个 shutdown 原子标志：进入销毁后，所有 AAudio 回调只准直接返回，
++ *         不再触碰任何 PA 对象（避免 close 期间的回调打到已释放内存）；
++ *      c) 让 no_close_hack 参数真正生效（跳过 AAudioStream_close，规避
++ *         libaaudio 在 close 时崩溃）。
++ *   3. 生命周期约定（按需求）：
++ *        - suspend / idle：只把 AAudio 停在 STOPPED，流保留，resume 时 requestStart；
++ *        - 只有收到“模块卸载请求”（pa__done）时才真正 AAudioStream_close()。
++ *   4. 对照 module-null-sink.c 的 pa__done() 顺序：unlink sink → shutdown thread
++ *      → thread_mq_done → sink unref → 释放私有资源 → xfree。
++ */
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdlib.h>
++#include <stdio.h>
++#include <errno.h>
++#include <unistd.h>
++
++#include <pulse/rtclock.h>
++#include <pulse/timeval.h>
++#include <pulse/xmalloc.h>
++
++#include <pulsecore/i18n.h>
++#include <pulsecore/macro.h>
++#include <pulsecore/sink.h>
++#include <pulsecore/module.h>
++#include <pulsecore/core-util.h>
++#include <pulsecore/modargs.h>
++#include <pulsecore/log.h>
++#include <pulsecore/thread.h>
++#include <pulsecore/thread-mq.h>
++#include <pulsecore/rtpoll.h>
++#include <pulsecore/atomic.h>
++
++#include <android/versioning.h>
++#undef __INTRODUCED_IN
++#define __INTRODUCED_IN(api_level)
++#include <aaudio/AAudio.h>
++
++PA_MODULE_AUTHOR("Tom Yan");
++PA_MODULE_DESCRIPTION("Android AAudio mmap sink (shared buffer, zero-copy)");
++PA_MODULE_VERSION("17.0-android");
++PA_MODULE_LOAD_ONCE(false);
++PA_MODULE_USAGE(
++    "sink_name=<name for the sink> "
++    "sink_properties=<properties for the sink> "
++    "rate=<sampling rate> "
++    "latency=<buffer length> "
++    "pm=<performance mode> "
++    "no_close_hack=<avoid segfault caused by AAudioStream_close()> "
++);
++
++#define DEFAULT_SINK_NAME "AAudio mmap sink"
++
++enum {
++    SINK_MESSAGE_RENDER = PA_SINK_MESSAGE_MAX,
++    SINK_MESSAGE_OPEN_STREAM
++};
++
++struct userdata {
++    pa_core *core;
++    pa_module *module;
++    pa_sink *sink;
++
++    pa_thread *thread;
++    pa_thread_mq thread_mq;
++    pa_rtpoll *rtpoll;
++    pa_rtpoll_item *rtpoll_item;
++    pa_asyncmsgq *aaudio_msgq;
++
++    uint32_t rate;
++    uint32_t latency;
++    uint32_t pm;
++    bool no_close;
++
++    pa_memchunk memchunk;
++    size_t frame_size;
++
++    AAudioStreamBuilder *builder;
++    AAudioStream *stream;
++    pa_sample_spec ss;
++
++    pa_mutex *mutex;
++    pa_memblockq *memblockq;
++
++    /* [FIX] 进入销毁流程后置 1；AAudio 回调只允许读这个标志然后直接返回 */
++    pa_atomic_t shutdown;
++};
++
++static const char* const valid_modargs[] = {
++    "sink_name", "sink_properties", "rate", "latency", "pm", "no_close_hack", NULL
++};
++
++// 前向声明
++void pa__done(pa_module *m);
++static int pa_open_aaudio_stream(struct userdata *u);
++static pa_usec_t get_latency(struct userdata *u);
++static bool stream_stop_and_wait(struct userdata *u, pa_usec_t timeout_usec);
++
++// ----------------- 核心：同步零拷贝渲染 -----------------
++static int process_render(struct userdata *u, void *audioData, int64_t numFrames) {
++    pa_assert(u->sink->thread_info.state != PA_SINK_INIT);
++
++    if (!PA_SINK_IS_LINKED(u->sink->thread_info.state))
++        return AAUDIO_CALLBACK_RESULT_STOP;
++
++    // 直接将 AAudio 的底层指针包装成 PA 的 memchunk，做到真正零拷贝
++    u->memchunk.memblock = pa_memblock_new_fixed(u->core->mempool, audioData, u->frame_size * numFrames, false);
++    u->memchunk.length = pa_memblock_get_length(u->memchunk.memblock);
++
++    // 强制性把数据填满（如果有静音，PA 内部会处理，但通常会等 VLC 数据）
++    pa_sink_render_into_full(u->sink, &u->memchunk);
++    pa_memblock_unref_fixed(u->memchunk.memblock);
++
++    return AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++
++// AAudio 回调（使用同步 send，强制等待 RT 线程渲染完成）
++static aaudio_data_callback_result_t data_callback(AAudioStream *stream, void *userdata, void *audioData, int32_t numFrames) {
++    struct userdata* u = userdata;
++    int r;
++
++    if (!u)
++        return AAUDIO_CALLBACK_RESULT_STOP;
++
++    /* [FIX] 销毁中 / 流已被替换：直接让 AAudio 停回调，绝不触碰 PA 对象 */
++    if (pa_atomic_load(&u->shutdown) || stream != u->stream)
++        return AAUDIO_CALLBACK_RESULT_STOP;
++
++    // 同步投递，这里会阻塞直到 RT 线程把数据填满 audioData
++    r = pa_asyncmsgq_send(u->aaudio_msgq, PA_MSGOBJECT(u->sink), SINK_MESSAGE_RENDER, audioData, numFrames, NULL);
++
++    /* [FIX] 规范返回值：负值（队列已不可用等）一律当 STOP，不要强转成枚举 */
++    if (r < 0)
++        return AAUDIO_CALLBACK_RESULT_STOP;
++    return r > 0 ? AAUDIO_CALLBACK_RESULT_STOP : AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++
++// ----------------- 核心：彻底移除死循环的 Error 处理 -----------------
++static void error_callback(AAudioStream *stream, void *userdata, aaudio_result_t error) {
++    struct userdata* u = userdata;
++    if (!u) return;
++
++    /* [FIX] 销毁流程中（尤其 AAudioStream_close() 内部会抛 DISCONNECTED）：
++       此时 u->sink 可能已被释放，绝不能继续往下走 */
++    if (pa_atomic_load(&u->shutdown))
++        return;
++
++    if (error != AAUDIO_ERROR_DISCONNECTED)
++        pa_log_debug("AAudio error: %d", error);
++
++    /* 注意：这里运行在 AudioServer 的回调线程，不是 PA 主循环线程；
++       pa_sink_suspend() 属于主循环侧 API，跨线程调用本身就不安全。
++       保留原有“断流即挂起”的语义，但仅在非销毁阶段执行。
++       若后续要彻底消除跨线程风险，可改为 post 到主循环 defer 事件里调用。 */
++    if (u->sink) {
++        pa_sink_suspend(u->sink, true, PA_SUSPEND_UNAVAILABLE);
++    }
++}
++
++static int sink_process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa_memchunk *memchunk) {
++    struct userdata* u = PA_SINK(o)->userdata;
++    pa_assert(u);
++
++    switch (code) {
++        case SINK_MESSAGE_RENDER:
++            // data 是 audioData 指针，offset 是 numFrames
++            return process_render(u, data, offset);
++
++        case SINK_MESSAGE_OPEN_STREAM:
++            if (pa_open_aaudio_stream(u) < 0) {
++                pa_log("pa_open_aaudio_stream() failed.");
++                return -1;
++            }
++            code = PA_SINK_MESSAGE_SET_FIXED_LATENCY;
++            offset = get_latency(u);
++            break;
++
++        // 动态延迟计算
++        case PA_SINK_MESSAGE_GET_LATENCY: {
++            pa_usec_t latency = 0;
++            if (u->stream) {
++                int32_t rate = AAudioStream_getSampleRate(u->stream);
++                int64_t frames_written = AAudioStream_getFramesWritten(u->stream);
++                int64_t frames_read = AAudioStream_getFramesRead(u->stream);
++                if (frames_written > frames_read && rate > 0) {
++                    latency += (pa_usec_t)((frames_written - frames_read) * PA_USEC_PER_SEC / rate);
++                }
++            }
++            if (data) *((pa_usec_t*)data) = latency;
++            return 0;
++        }
++    }
++
++    return pa_sink_process_msg(o, code, data, offset, memchunk);
++}
++
++static void thread_func(void *userdata) {
++    struct userdata *u = userdata;
++    pa_thread_mq_install(&u->thread_mq);
++
++    for (;;) {
++        int ret;
++        if (PA_UNLIKELY(u->sink->thread_info.rewind_requested))
++          pa_sink_process_rewind(u->sink, 0);
++
++        if ((ret = pa_rtpoll_run(u->rtpoll)) < 0) goto fail;
++        if (ret == 0) goto finish;
++    }
++
++fail:
++    pa_asyncmsgq_post(u->thread_mq.outq, PA_MSGOBJECT(u->core), PA_CORE_MESSAGE_UNLOAD_MODULE, u->module, 0, NULL, NULL);
++    pa_asyncmsgq_wait_for(u->thread_mq.inq, PA_MESSAGE_SHUTDOWN);
++finish:
++    return;
++}
++
++static int pa_open_aaudio_stream(struct userdata *u) {
++    bool want_float;
++    aaudio_format_t format;
++    pa_sample_spec *ss = &u->ss;
++    aaudio_result_t res;
++
++    res = AAudio_createStreamBuilder(&u->builder);
++    if (res != AAUDIO_OK) return -1;
++
++    AAudioStreamBuilder_setDirection(u->builder, AAUDIO_DIRECTION_OUTPUT);
++    AAudioStreamBuilder_setPerformanceMode(u->builder, AAUDIO_PERFORMANCE_MODE_NONE + u->pm);
++    AAudioStreamBuilder_setDataCallback(u->builder, data_callback, u);
++    AAudioStreamBuilder_setErrorCallback(u->builder, error_callback, u);
++
++    want_float = ss->format > PA_SAMPLE_S16BE;
++    ss->format = want_float ? PA_SAMPLE_FLOAT32LE : PA_SAMPLE_S16LE;
++    format = want_float ? AAUDIO_FORMAT_PCM_FLOAT : AAUDIO_FORMAT_PCM_I16;
++    AAudioStreamBuilder_setFormat(u->builder, format);
++
++    if (u->rate) AAudioStreamBuilder_setSampleRate(u->builder, u->rate);
++    AAudioStreamBuilder_setChannelCount(u->builder, ss->channels);
++
++    // 加大底层缓冲，防止同步机制偶尔被系统调度打断导致爆音
++    AAudioStreamBuilder_setBufferCapacityInFrames(u->builder, 4096);
++
++    res = AAudioStreamBuilder_openStream(u->builder, &u->stream);
++    if (res != AAUDIO_OK) {
++        AAudioStreamBuilder_delete(u->builder);
++        u->builder = NULL;
++        u->stream = NULL;
++        return -1;
++    }
++    AAudioStreamBuilder_delete(u->builder);
++    u->builder = NULL;
++
++    ss->rate = AAudioStream_getSampleRate(u->stream);
++    u->frame_size = pa_frame_size(ss);
++
++    return 0;
++}
++
++static pa_usec_t get_latency(struct userdata *u) {
++    if(!u->latency) {
++        return PA_USEC_PER_SEC * AAudioStream_getBufferSizeInFrames(u->stream) / u->ss.rate / 2;
++    } else {
++        return PA_USEC_PER_MSEC * u->latency;
++    }
++}
++
++/*
++ * [FIX] 请求停止并等待流真正进入 STOPPED。
++ *
++ * 策略（按“只有模块退出才 close”的约定）：
++ *   - suspend / idle：只把 AAudio 停在 STOPPED，流本身保留，resume 时 requestStart
++ *     即可恢复，全程不 close；
++ *   - 模块卸载（pa__done）：再走完整等待，确认 STOPPED 之后才 close。
++ *
++ * timeout_usec 控制最长等待：IO 线程里用短超时（避免卡住渲染线程），
++ * 卸载路径用长超时（确保 close 之前绝无回调在飞）。
++ * 返回 true 表示已经是（或已到达）STOPPED / CLOSED。
++ */
++static bool stream_stop_and_wait(struct userdata *u, pa_usec_t timeout_usec) {
++    aaudio_stream_state_t cur, next;
++    pa_usec_t spent = 0;
++    const pa_usec_t step_usec = 5 * PA_USEC_PER_MSEC;
++
++    if (!u->stream)
++        return true;
++
++    cur = AAudioStream_getState(u->stream);
++
++    if (cur == AAUDIO_STREAM_STATE_STOPPED ||
++        cur == AAUDIO_STREAM_STATE_CLOSED ||
++        cur == AAUDIO_STREAM_STATE_CLOSING ||
++        cur == AAUDIO_STREAM_STATE_UNINITIALIZED ||
++        cur == AAUDIO_STREAM_STATE_UNKNOWN)
++        return true;
++
++    if (AAudioStream_requestStop(u->stream) == AAUDIO_OK)
++        pa_log_info("AAudio mmap sink: Stop requested (state=%d)", (int) cur);
++
++    cur = AAUDIO_STREAM_STATE_STOPPING;
++    while (spent < timeout_usec) {
++        next = cur;
++        if (AAudioStream_waitForStateChange(u->stream, cur, &next, (int64_t) step_usec * 1000) != AAUDIO_OK)
++            break;
++        if (next == AAUDIO_STREAM_STATE_STOPPED || next == AAUDIO_STREAM_STATE_CLOSED) {
++            pa_log_info("AAudio mmap sink: Stopped (state=%d)", (int) next);
++            return true;
++        }
++        cur = next;
++        spent += step_usec;
++    }
++
++    pa_log_warn("AAudio mmap sink: stream did not reach STOPPED within %lu us",
++                (unsigned long) timeout_usec);
++    return false;
++}
++
++static int state_func_main(pa_sink *s, pa_sink_state_t state, pa_suspend_cause_t suspend_cause) {
++    struct userdata *u = s->userdata;
++
++    /* [FIX] 销毁中不再重新打开流 */
++    if (pa_atomic_load(&u->shutdown))
++        return 0;
++
++    if (s->state == PA_SINK_SUSPENDED && PA_SINK_IS_OPENED(state)) {
++        if (pa_asyncmsgq_send(u->aaudio_msgq, PA_MSGOBJECT(u->sink), SINK_MESSAGE_OPEN_STREAM, NULL, 0, NULL) < 0)
++            return -1;
++        s->alternate_sample_rate = u->ss.rate;
++        pa_sink_reconfigure(s, &u->ss, false);
++        s->default_sample_rate = u->ss.rate;
++    }
++    return 0;
++}
++
++static int state_func_io(pa_sink *s, pa_sink_state_t state, pa_suspend_cause_t suspend_cause) {
++    struct userdata *u = s->userdata;
++
++    /* [FIX] 销毁中不再请求启停，交给 pa__done() 的 stream_stop_and_wait() 统一收尾 */
++    if (pa_atomic_load(&u->shutdown))
++        return 0;
++
++    if (state == PA_SINK_SUSPENDED || state == PA_SINK_UNLINKED) {
++
++        // 👇 核心修复：挂起/注销时永远不关闭流，只把 AAudio 停在 STOPPED
++        if (PA_SINK_IS_OPENED(s->thread_info.state) && u->stream) {
++            /* IO 线程里只做有限等待（100ms），避免长时间卡住渲染线程；
++               真正的“确保已 STOPPED 再 close”放在 pa__done() 里做 */
++            stream_stop_and_wait(u, 100 * PA_USEC_PER_MSEC);
++            pa_log_info("AAudio mmap sink: Suspended (STOPPED, stream kept open)");
++        }
++
++    } else if (s->thread_info.state == PA_SINK_SUSPENDED && PA_SINK_IS_OPENED(state)) {
++
++        // 唤醒时重新启动（只在流确实处于停止态时才 start，避免重复 start）
++        if (u->stream) {
++            aaudio_stream_state_t st = AAudioStream_getState(u->stream);
++            if (st == AAUDIO_STREAM_STATE_STOPPED ||
++                st == AAUDIO_STREAM_STATE_STOPPING ||
++                st == AAUDIO_STREAM_STATE_PAUSED ||
++                st == AAUDIO_STREAM_STATE_DISCONNECTED) {
++                if (AAudioStream_requestStart(u->stream) < 0)
++                    pa_log("AAudioStream_requestStart() failed.");
++                pa_log_info("AAudio mmap sink: Resumed (Start requested)");
++            }
++        }
++
++    } else if (s->thread_info.state == PA_SINK_INIT && PA_SINK_IS_LINKED(state)) {
++        if (PA_SINK_IS_OPENED(state) && u->stream) {
++            if (AAudioStream_requestStart(u->stream) < 0)
++                pa_log("AAudioStream_requestStart() failed.");
++        }
++    }
++    return 0;
++}
++
++static void reconfigure_func(pa_sink *s, pa_sample_spec *ss, bool passthrough) {
++    s->sample_spec.rate = ss->rate;
++}
++
++int pa__init(pa_module*m) {
++    struct userdata *u = NULL;
++    pa_channel_map map;
++    pa_modargs *ma = NULL;
++    pa_sink_new_data data;
++
++    pa_assert(m);
++
++    m->userdata = u = pa_xnew0(struct userdata, 1);
++    u->core = m->core;
++    u->module = m;
++    u->rtpoll = pa_rtpoll_new();
++    pa_atomic_store(&u->shutdown, 0);          /* [FIX] 显式初始化 */
++
++    if (pa_thread_mq_init(&u->thread_mq, m->core->mainloop, u->rtpoll) < 0) goto fail;
++
++    u->aaudio_msgq = pa_asyncmsgq_new(0);
++    if (!u->aaudio_msgq) goto fail;
++    u->rtpoll_item = pa_rtpoll_item_new_asyncmsgq_read(u->rtpoll, PA_RTPOLL_EARLY-1, u->aaudio_msgq);
++
++    if (!(ma = pa_modargs_new(m->argument, valid_modargs))) goto fail;
++
++    u->ss = m->core->default_sample_spec;
++    map = m->core->default_channel_map;
++    pa_modargs_get_sample_rate(ma, &u->rate);
++    pa_modargs_get_value_u32(ma, "latency", &u->latency);
++    u->pm = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY - AAUDIO_PERFORMANCE_MODE_NONE;
++    pa_modargs_get_value_u32(ma, "pm", &u->pm);
++    pa_modargs_get_value_boolean(ma, "no_close_hack", &u->no_close);
++
++    if (pa_open_aaudio_stream(u) < 0) goto fail;
++
++    pa_sink_new_data_init(&data);
++    data.driver = __FILE__;
++    data.module = m;
++    pa_sink_new_data_set_name(&data, pa_modargs_get_value(ma, "sink_name", DEFAULT_SINK_NAME));
++    pa_sink_new_data_set_sample_spec(&data, &u->ss);
++    pa_sink_new_data_set_alternate_sample_rate(&data, u->ss.rate);
++    pa_sink_new_data_set_channel_map(&data, &map);
++    pa_proplist_sets(data.proplist, PA_PROP_DEVICE_DESCRIPTION, _("AAudio Output"));
++    pa_proplist_sets(data.proplist, PA_PROP_DEVICE_CLASS, "abstract");
++
++    if (pa_modargs_get_proplist(ma, "sink_properties", data.proplist, PA_UPDATE_REPLACE) < 0) {
++        pa_sink_new_data_done(&data);
++        goto fail;
++    }
++
++    u->sink = pa_sink_new(m->core, &data, 0);
++    pa_sink_new_data_done(&data);
++    if (!u->sink) goto fail;
++
++    u->sink->parent.process_msg = sink_process_msg;
++    u->sink->set_state_in_main_thread = state_func_main;
++    u->sink->set_state_in_io_thread = state_func_io;
++    u->sink->reconfigure = reconfigure_func;
++    u->sink->userdata = u;
++
++    pa_sink_set_asyncmsgq(u->sink, u->thread_mq.inq);
++    pa_sink_set_rtpoll(u->sink, u->rtpoll);
++    pa_sink_set_fixed_latency(u->sink, get_latency(u));
++
++    if (!(u->thread = pa_thread_new("aaudio-sink", thread_func, u))) goto fail;
++
++    pa_sink_put(u->sink);
++    pa_modargs_free(ma);
++    return 0;
++
++fail:
++    if (ma) pa_modargs_free(ma);
++    pa__done(m);
++    return -1;
++}
++
++int pa__get_n_used(pa_module *m) {
++    struct userdata *u;
++    pa_assert(m);
++    pa_assert_se(u = m->userdata);
++    return pa_sink_linked_by(u->sink);
++}
++
++void pa__done(pa_module*m) {
++    struct userdata *u;
++
++    pa_assert(m);
++
++    if (!(u = m->userdata))
++        return;
++
++    /* [FIX] 0) 先立旗：此后任何 AAudio 回调（data / error）只准直接返回，
++     *         不再触碰 sink、msgq 等任何 PA 对象。 */
++    pa_atomic_store(&u->shutdown, 1);
++
++    /* [FIX] 1) 先从 core 中注销 sink。此时 RT 线程还活着，
++     *         能正常处理 SET_STATE 消息，也能把 data_callback 里
++     *         阻塞中的 pa_asyncmsgq_send() 应答掉（状态非 LINKED → 返回 STOP）。 */
++    if (u->sink)
++        pa_sink_unlink(u->sink);
++
++    /* [FIX] 2) 停 AAudio，并等它真正进入 STOPPED。
++     *         必须在停 RT 线程之前做：否则 close 时还有 send 在飞。
++     *         这里是唯一会 close 流的地方（模块退出请求），
++     *         普通 suspend / idle 只把流停在 STOPPED，不会再 close。 */
++    stream_stop_and_wait(u, 2 * PA_USEC_PER_SEC);
++
++    /* [FIX] 3) 再终止 RT 线程（与 module-null-sink 的收尾顺序一致） */
++    if (u->thread) {
++        pa_asyncmsgq_send(u->thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
++        pa_thread_free(u->thread);
++        u->thread = NULL;
++    }
++    pa_thread_mq_done(&u->thread_mq);
++
++    /* [FIX] 4) 回调线程已完全静止，此时 close 才安全；
++     *         no_close_hack=1 时跳过 close（进程即将退出，泄漏一条流换取不崩） */
++    if (u->stream) {
++        if (u->no_close) {
++            pa_log_info("AAudio mmap sink: no_close_hack enabled, leaking stream to avoid close() crash");
++        } else {
++            AAudioStream_close(u->stream);
++        }
++        u->stream = NULL;
++    }
++    if (u->builder) {
++        AAudioStreamBuilder_delete(u->builder);
++        u->builder = NULL;
++    }
++
++    /* [FIX] 5) 拆 rtpoll 相关资源（线程已停，不会再有投递） */
++    if (u->rtpoll_item) {
++        pa_rtpoll_item_free(u->rtpoll_item);
++        u->rtpoll_item = NULL;
++    }
++    if (u->aaudio_msgq) {
++        pa_asyncmsgq_unref(u->aaudio_msgq);
++        u->aaudio_msgq = NULL;
++    }
++    if (u->rtpoll) {
++        pa_rtpoll_free(u->rtpoll);
++        u->rtpoll = NULL;
++    }
++
++    /* [FIX] 6) 最后才释放 sink，并且务必置 NULL ——
++     *         让任何迟到回调里的 if (u->sink) 判断失效，避免 use-after-free */
++    if (u->sink) {
++        pa_sink_unref(u->sink);
++        u->sink = NULL;
++    }
++
++    /* 原代码里这两个字段从未被初始化使用，保留兼容清理逻辑 */
++    if (u->memblockq) {
++        pa_memblockq_free(u->memblockq);
++        u->memblockq = NULL;
++    }
++    if (u->mutex) {
++        pa_mutex_free(u->mutex);
++        u->mutex = NULL;
++    }
++
++    pa_xfree(u);
++    m->userdata = NULL;
++}
+diff --git a/src/modules/module-aaudio-sink.c b/src/modules/module-aaudio-sink.c
+new file mode 100644
+index 0000000..b298c27
+--- /dev/null
++++ b/src/modules/module-aaudio-sink.c
+@@ -0,0 +1,922 @@
++/***
++  module-aaudio-sink.c  ——  Android AAudio sink（普通模式 / 阻塞写）
++
++  与 module-aaudio-mmap-sink.c（共享缓冲 / 零拷贝模式）的区别：
++
++    共享缓冲模式：设置 data callback，把 AAudio 的底层 buffer 指针用
++                  pa_memblock_new_fixed() 包成 memchunk，PA 直接渲染进去，
++                  回调线程通过 pa_asyncmsgq_send() 同步等待渲染完成。
++                  —— 没有任何一次数据拷贝，但回调线程与 RT 线程强耦合。
++
++    普通模式（本文件）：不设置 data callback。RT 线程主动从 PA 拉数据
++                  （pa_sink_render()），拿到自己的 memblock，然后调用
++                  AAudioStream_write() 阻塞写入 AAudio。
++                  —— 有一次拷贝，但线程模型是标准 sink 模型，和
++                     module-null-sink / module-alsa-sink 一致，可控性更好。
++                  代价是每帧一次 memcpy（约 4096 帧 × 4 字节 = 16KB / 93ms）。
++
++  线程模型（照抄 module-null-sink 的节奏，把“丢弃数据”换成“写进 AAudio”）：
++    rtpoll 循环 / timestamp 计时 / set_state_in_io_thread /
++    update_requested_latency，全部与 null-sink 同构；
++    区别只在 process_render() 里 pa_sink_render() 之后不是 unref 丢掉，
++    而是 aaudio_write_all() 写下去。
++
++  为什么不再需要 shutdown 时那套复杂收尾：
++    没有 data / error callback，AAudio 不会从自己的线程插进来，
++    音频路径上只有 RT 线程一个写者，停线程 + 停流顺序天然安全。
++    流被抢占 / 路由切换由 write() 返回 AAUDIO_ERROR_DISCONNECTED 发现：
++    RT 线程置 stream_dead 后立刻收手，不再碰这条流；主线程通过 defer 关旧流、
++    开新流（失败则 1s 后重试），开成功后清标志，RT 线程自己接着写。
++
++  编译：放进 src/modules/，已加入 src/modules/meson.build 的 all_modules 列表，
++        依赖 aaudio（cc.find_library('aaudio')）。
++  加载：load-module module-aaudio-sink sink_name=aaudio rate=48000
++***/
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <errno.h>
++#include <unistd.h>
++
++#include <pulse/rtclock.h>
++#include <pulse/timeval.h>
++#include <pulse/util.h>
++#include <pulse/sample.h>
++#include <pulse/xmalloc.h>
++
++#include <pulsecore/i18n.h>
++#include <pulsecore/macro.h>
++#include <pulsecore/core.h>
++#include <pulsecore/sink.h>
++#include <pulsecore/module.h>
++#include <pulsecore/core-util.h>
++#include <pulsecore/modargs.h>
++#include <pulsecore/log.h>
++#include <pulsecore/thread.h>
++#include <pulsecore/thread-mq.h>
++#include <pulsecore/rtpoll.h>
++#include <pulsecore/memchunk.h>
++#include <pulsecore/atomic.h>
++
++#include <android/versioning.h>
++#undef __INTRODUCED_IN
++#define __INTRODUCED_IN(api_level)
++#include <aaudio/AAudio.h>
++
++PA_MODULE_AUTHOR("Tom Yan");
++PA_MODULE_DESCRIPTION("Android AAudio sink (blocking write mode)");
++PA_MODULE_VERSION("17.0-android");
++PA_MODULE_LOAD_ONCE(false);
++PA_MODULE_USAGE(
++    "sink_name=<name for the sink> "
++    "sink_properties=<properties for the sink> "
++    "format=<sample format> "
++    "rate=<sample rate> "
++    "channels=<number of channels> "
++    "channel_map=<channel map> "
++    "latency=<block length in ms, default 50> "
++    "pm=<performance mode offset: 0=none, 2=low_latency> "
++    "buffer_frames=<AAudio buffer capacity in frames, 0=let AAudio decide> "
++    "write_timeout_usec=<per-write timeout in us, default 100000>"
++);
++
++#define DEFAULT_SINK_NAME "AAudio sink"
++
++/* 每次向 AAudio 递交的数据块长度；决定 IO 线程响应消息的最坏延迟 */
++#define DEFAULT_BLOCK_USEC (50 * PA_USEC_PER_MSEC)
++/* 上限：再大就会让 suspend / shutdown 消息等待过久 */
++#define MAX_BLOCK_USEC (200 * PA_USEC_PER_MSEC)
++/* 写不进去时（流还在 STARTING、缓冲暂时满）的重试间隔，避免忙等 */
++#define RETRY_USEC (5 * PA_USEC_PER_MSEC)
++#define DEFAULT_WRITE_TIMEOUT_USEC 100000
++#define MAX_WRITE_TIMEOUT_USEC 250000
++
++struct userdata {
++    pa_core *core;
++    pa_module *module;
++    pa_sink *sink;
++
++    pa_thread *thread;
++    pa_thread_mq thread_mq;
++    pa_rtpoll *rtpoll;
++
++    /* 参数 */
++    uint32_t pm;                  /* 相对 AAUDIO_PERFORMANCE_MODE_NONE 的偏移 */
++    uint32_t buffer_frames;       /* 0 = 不指定，交给 AAudio */
++    uint32_t write_timeout_usec;
++    uint32_t latency_ms;
++
++    /* 运行态 */
++    size_t frame_size;
++    pa_usec_t block_usec;         /* 当前目标缓冲深度 */
++    pa_usec_t timestamp;          /* 已交给 AAudio 的音频“播完”时刻 */
++
++    AAudioStreamBuilder *builder;
++    AAudioStream *stream;
++    pa_sample_spec ss;
++
++    pa_atomic_t shutdown;         /* 进入销毁流程 */
++    pa_atomic_t stream_dead;      /* 流已断开 / 写失败，需要重建 */
++
++    pa_defer_event *rebuild_defer; /* RT 线程请求主线程立刻重建流 */
++    pa_time_event *rebuild_timer;  /* 重建失败后的 1s 重试，只在主线程用 */
++
++    bool mq_inited;               /* pa_thread_mq_init 成功过，才能 pa_thread_mq_done */
++};
++
++static const char* const valid_modargs[] = {
++    "sink_name",
++    "sink_properties",
++    "format",
++    "rate",
++    "channels",
++    "channel_map",
++    "latency",
++    "pm",
++    "buffer_frames",
++    "write_timeout_usec",
++    NULL
++};
++
++void pa__done(pa_module *m);
++
++/* ---------------- AAudio 流管理 ---------------- */
++
++static void aaudio_close_stream(struct userdata *u) {
++    if (u->stream) {
++        AAudioStream_close(u->stream);
++        u->stream = NULL;
++    }
++    if (u->builder) {
++        AAudioStreamBuilder_delete(u->builder);
++        u->builder = NULL;
++    }
++}
++
++static int pa_open_aaudio_stream(struct userdata *u) {
++    bool want_float;
++    aaudio_format_t format;
++    pa_sample_spec *ss = &u->ss;
++    aaudio_result_t res;
++
++    pa_assert(!u->stream);
++
++    res = AAudio_createStreamBuilder(&u->builder);
++    if (res != AAUDIO_OK) {
++        pa_log("AAudio_createStreamBuilder() failed: %d", (int) res);
++        return -1;
++    }
++
++    AAudioStreamBuilder_setDirection(u->builder, AAUDIO_DIRECTION_OUTPUT);
++    AAudioStreamBuilder_setPerformanceMode(
++        u->builder, (aaudio_performance_mode_t) (AAUDIO_PERFORMANCE_MODE_NONE + u->pm));
++
++    /* 关键差异：一个 callback 都不注册（data / error 都不设）。
++       - 没有 data callback，AAudio 就不会从自己的线程里向我们要数据，
++         数据全部由我们的 RT 线程主动 write() 推下去；
++       - 没有 error callback，断流 / 被抢占一律通过 write() 的返回值发现，
++         彻底避免了“回调线程碰 PA 对象”这一类跨线程问题。 */
++
++    want_float = ss->format > PA_SAMPLE_S16BE;
++    ss->format = want_float ? PA_SAMPLE_FLOAT32LE : PA_SAMPLE_S16LE;
++    format = want_float ? AAUDIO_FORMAT_PCM_FLOAT : AAUDIO_FORMAT_PCM_I16;
++    AAudioStreamBuilder_setFormat(u->builder, format);
++
++    AAudioStreamBuilder_setSampleRate(u->builder, (int32_t) ss->rate);
++    AAudioStreamBuilder_setChannelCount(u->builder, (int32_t) ss->channels);
++
++    if (u->buffer_frames > 0)
++        AAudioStreamBuilder_setBufferCapacityInFrames(u->builder, (int32_t) u->buffer_frames);
++
++    res = AAudioStreamBuilder_openStream(u->builder, &u->stream);
++    AAudioStreamBuilder_delete(u->builder);
++    u->builder = NULL;
++
++    if (res != AAUDIO_OK) {
++        u->stream = NULL;
++        pa_log("AAudioStreamBuilder_openStream() failed: %d", (int) res);
++        return -1;
++    }
++
++    ss->rate = (uint32_t) AAudioStream_getSampleRate(u->stream);
++    u->frame_size = pa_frame_size(ss);
++
++    pa_log_info("AAudio sink: stream opened, %s rate=%u frames/block=%d buffer=%d",
++                pa_sample_format_to_string(ss->format), ss->rate,
++                (int) AAudioStream_getFramesPerBurst(u->stream),
++                (int) AAudioStream_getBufferSizeInFrames(u->stream));
++
++    return 0;
++}
++
++/* 请求停止并等待真正进入 STOPPED（requestStop 是异步的） */
++static bool stream_stop_and_wait(struct userdata *u, pa_usec_t timeout_usec) {
++    aaudio_stream_state_t cur, next;
++    pa_usec_t spent = 0;
++    const pa_usec_t step_usec = 5 * PA_USEC_PER_MSEC;
++
++    if (!u->stream)
++        return true;
++
++    cur = AAudioStream_getState(u->stream);
++    if (cur == AAUDIO_STREAM_STATE_STOPPED ||
++        cur == AAUDIO_STREAM_STATE_CLOSED ||
++        cur == AAUDIO_STREAM_STATE_CLOSING ||
++        cur == AAUDIO_STREAM_STATE_UNINITIALIZED ||
++        cur == AAUDIO_STREAM_STATE_UNKNOWN ||
++        cur == AAUDIO_STREAM_STATE_OPEN ||          /* 还没 start 过，无需 stop */
++        cur == AAUDIO_STREAM_STATE_DISCONNECTED)    /* 已经断了，stop 无意义 */
++        return true;
++
++    if (AAudioStream_requestStop(u->stream) == AAUDIO_OK)
++        pa_log_debug("AAudio sink: stop requested (state=%d)", (int) cur);
++
++    cur = AAUDIO_STREAM_STATE_STOPPING;
++    /* 循环次数由 timeout_usec / step_usec 硬性封顶，绝不可能是死循环。
++       waitForStateChange 返回 TIMEOUT 只代表“这一小段内没人改状态”，
++       属于正常抖动，要继续等下一段；只有硬错误才跳出。 */
++    while (spent < timeout_usec) {
++        aaudio_result_t r;
++
++        next = cur;
++        r = AAudioStream_waitForStateChange(u->stream, cur, &next, (int64_t) step_usec * 1000);
++
++        if (r == AAUDIO_ERROR_TIMEOUT) {
++            spent += step_usec;
++            continue;
++        }
++
++        if (r != AAUDIO_OK)
++            break;
++
++        if (next == AAUDIO_STREAM_STATE_STOPPED || next == AAUDIO_STREAM_STATE_CLOSED) {
++            pa_log_debug("AAudio sink: stopped (state=%d)", (int) next);
++            return true;
++        }
++
++        if (next == AAUDIO_STREAM_STATE_DISCONNECTED) {
++            /* 已经断开，等不到 STOPPED，交给调用方继续后面流程 */
++            pa_log_info("AAudio sink: stream disconnected while stopping");
++            return true;
++        }
++
++        cur = next;
++        spent += step_usec;
++    }
++
++    pa_log_warn("AAudio sink: stream did not reach STOPPED within %lu us",
++                (unsigned long) timeout_usec);
++    return false;
++}
++
++/* 只有 STARTED 状态才能 write；STARTING / PAUSED / STOPPED 一律先跳过 */
++static bool stream_can_write(struct userdata *u) {
++    aaudio_stream_state_t st;
++
++    if (!u->stream)
++        return false;
++    if (pa_atomic_load(&u->shutdown))
++        return false;
++    if (pa_atomic_load(&u->stream_dead))
++        return false;
++
++    st = AAudioStream_getState(u->stream);
++
++    if (st == AAUDIO_STREAM_STATE_OPEN) {
++        /* 兜底：正常路径由 set_state_in_io_thread 的 resume 分支发起 start。
++           万一那条路径没走到（不同版本回调时序差异），这里补一次，
++           否则流会永远停在 OPEN，sink 一直没声音、线程 5ms 空转一次。
++           requestStart 成功后状态立刻变 STARTING，不会重复调用。 */
++        if (AAudioStream_requestStart(u->stream) != AAUDIO_OK)
++            pa_log_debug("AAudio sink: lazy requestStart failed");
++        return false;
++    }
++
++    return st == AAUDIO_STREAM_STATE_STARTED;
++}
++
++/*
++ * 把一段连续内存写进 AAudio。
++ * 返回实际写入的字节数；<0 表示硬错误（断流等），调用方需要挂起 sink。
++ *
++ * timeout 用有限值而不是 0：AAudio 里 0 表示“无限等待”，
++ * 会给不了线程机会检查 shutdown / 消息，这里统一用有限超时后重试。
++ */
++static int aaudio_write_all(struct userdata *u, const void *data, size_t bytes) {
++    const uint8_t *p = data;
++    size_t off = 0;
++
++    /* frame_size 为 0 会让下面的除法直接除零崩掉，先挡一次 */
++    if (!u->stream || u->frame_size == 0)
++        return -1;
++
++    while (off < bytes) {
++        int32_t frames;
++        aaudio_result_t res;
++
++        /* 卸载流程已开始：不要再往下写，尽快退出让主线程收尾 */
++        if (pa_atomic_load(&u->shutdown))
++            break;
++
++        frames = (int32_t) ((bytes - off) / u->frame_size);
++        if (frames <= 0)
++            break;
++
++        res = AAudioStream_write(u->stream, p + off, frames,
++                                 (int64_t) u->write_timeout_usec * 1000);
++
++        if (res < 0) {
++            if (res == AAUDIO_ERROR_DISCONNECTED) {
++                pa_log_info("AAudio sink: stream disconnected while writing");
++                return -1;
++            }
++            if (res == AAUDIO_ERROR_TIMEOUT) {
++                /* 缓冲暂时满：把已写部分交回去，本轮到此为止 */
++                break;
++            }
++            if (res == AAUDIO_ERROR_INVALID_STATE) {
++                /* 还没完全 STARTED：本轮放弃，下一轮重试 */
++                break;
++            }
++            pa_log("AAudio sink: AAudioStream_write() failed: %d", (int) res);
++            return -1;
++        }
++
++        if (res == 0)
++            /* 一帧都没写进去：立刻结束本轮，交给上层用 RETRY_USEC 退避，
++               这里绝不能 continue，否则就是空转死循环 */
++            break;
++
++        off += (size_t) res * u->frame_size;
++    }
++
++    return (int) off;
++}
++
++/* ---------------- sink 消息 ---------------- */
++
++static int sink_process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa_memchunk *chunk) {
++    struct userdata *u = PA_SINK(o)->userdata;
++
++    pa_assert(u);
++
++    switch (code) {
++        case PA_SINK_MESSAGE_GET_LATENCY: {
++            pa_usec_t now;
++
++            now = pa_rtclock_now();
++            *((pa_usec_t *) data) = u->timestamp > now ? u->timestamp - now : 0;
++
++            return 0;
++        }
++    }
++
++    return pa_sink_process_msg(o, code, data, offset, chunk);
++}
++
++/* ---------------- IO 线程 ---------------- */
++
++static void sink_recalculate_max_request_and_rewind(pa_sink *s) {
++    struct userdata *u;
++    size_t nbytes, align;
++
++    pa_sink_assert_ref(s);
++    pa_assert_se(u = s->userdata);
++
++    nbytes = pa_usec_to_bytes(u->block_usec, &s->sample_spec);
++    align = u->frame_size > 0 ? u->frame_size : 1;
++    nbytes = (nbytes / align) * align;
++    if (nbytes < align)
++        nbytes = align;
++
++    /* 常规写模式不做 rewind：数据已经交给 AAudio，拿不回来 */
++    pa_sink_set_max_rewind_within_thread(s, 0);
++    pa_sink_set_max_request_within_thread(s, nbytes);
++}
++
++/*
++ * 从 PA 拉数据，再写进 AAudio。
++ * 结构与 module-null-sink 的 process_render() 一致，只是最后一步不同：
++ * null-sink 把 chunk 丢掉，这里把 chunk 写进硬件。
++ */
++static void process_render(struct userdata *u, pa_usec_t now) {
++    pa_assert(u);
++
++    while (u->timestamp < now + u->block_usec) {
++        pa_memchunk chunk;
++        size_t request_size, align;
++        pa_usec_t adv;
++        int written;
++
++        if (PA_UNLIKELY(pa_atomic_load(&u->shutdown)))
++            return;
++
++        request_size = pa_usec_to_bytes(now + u->block_usec - u->timestamp, &u->sink->sample_spec);
++        request_size = PA_MIN(request_size, u->sink->thread_info.max_request);
++
++        align = u->frame_size > 0 ? u->frame_size : 1;
++        request_size = (request_size / align) * align;
++        if (request_size < align)
++            request_size = align;
++
++        pa_sink_render(u->sink, request_size, &chunk);
++        if (!chunk.memblock) {
++            u->timestamp = now + RETRY_USEC;
++            return;
++        }
++
++        written = aaudio_write_all(u,
++                                   (const uint8_t *) pa_memblock_acquire(chunk.memblock) + chunk.index,
++                                   chunk.length);
++        pa_memblock_release(chunk.memblock);
++        pa_memblock_unref(chunk.memblock);
++
++        if (written < 0) {
++            /* 硬错误：标记后请主线程重建流，RT 线程马上收手，不再碰这条流 */
++            pa_log_info("AAudio sink: write failed, requesting stream rebuild");
++            pa_atomic_store(&u->stream_dead, 1);
++            /* shutdown 之后 defer 事件可能已被释放，必须先看标志再碰指针 */
++            if (!pa_atomic_load(&u->shutdown) && u->rebuild_defer)
++                u->core->mainloop->defer_enable(u->rebuild_defer, 1);
++            u->timestamp = now;
++            return;
++        }
++
++        if (written == 0) {
++            /* 一点都没写进去（缓冲满 / 尚未 STARTED），稍后退避重试，别忙等 */
++            u->timestamp = now + RETRY_USEC;
++            return;
++        }
++
++        /* 写入量换算成时间前进量。理论上至少一帧 > 1us；万一取整成 0，
++           这里兜底成 1us，保证 while 的推进条件一定成立 —— 这是防死循环的关键。 */
++        adv = pa_bytes_to_usec((size_t) written, &u->sink->sample_spec);
++        if (adv == 0)
++            adv = 1;
++        u->timestamp += adv;
++
++        if ((size_t) written < chunk.length)
++            /* 部分写入：本轮结束，剩下的下一轮继续 */
++            return;
++    }
++}
++
++static int sink_set_state_in_io_thread_cb(pa_sink *s, pa_sink_state_t new_state, pa_suspend_cause_t new_suspend_cause) {
++    struct userdata *u;
++
++    pa_assert(s);
++    pa_assert_se(u = s->userdata);
++
++    if (s->thread_info.state == PA_SINK_SUSPENDED || s->thread_info.state == PA_SINK_INIT) {
++        if (PA_SINK_IS_OPENED(new_state)) {
++            /* 从挂起恢复：把时间轴对齐到现在，不要“补播”挂起期间的数据 */
++            u->timestamp = pa_rtclock_now();
++
++            if (!pa_atomic_load(&u->stream_dead) && u->stream) {
++                /* 流已经死掉就不去 start 它，交给主线程的 rebuild 路径处理，
++                   否则每次 resume 都白刷一条失败日志 */
++                if (AAudioStream_requestStart(u->stream) == AAUDIO_OK)
++                    pa_log_info("AAudio sink: Resumed (Start requested)");
++                else
++                    pa_log("AAudio sink: AAudioStream_requestStart() failed");
++            }
++
++            /* 必须在第一块数据渲染之前刷新 max_request / max_rewind */
++            sink_recalculate_max_request_and_rewind(s);
++        }
++    }
++
++    if (PA_SINK_IS_OPENED(s->thread_info.state) &&
++        (new_state == PA_SINK_SUSPENDED || new_state == PA_SINK_UNLINKED)) {
++
++        /* 挂起 / 卸载：只 stop，不 close（close 只出现在卸载和流重建两处） */
++        u->timestamp = pa_rtclock_now();
++        stream_stop_and_wait(u, 100 * PA_USEC_PER_MSEC);
++        pa_log_info("AAudio sink: Suspended (STOPPED, stream kept open)");
++    }
++
++    return 0;
++}
++
++static void sink_update_requested_latency_cb(pa_sink *s) {
++    struct userdata *u;
++
++    pa_sink_assert_ref(s);
++    pa_assert_se(u = s->userdata);
++
++    u->block_usec = pa_sink_get_requested_latency_within_thread(s);
++
++    if (u->block_usec == (pa_usec_t) -1 || u->block_usec == 0)
++        u->block_usec = s->thread_info.max_latency;
++
++    if (u->block_usec > MAX_BLOCK_USEC)
++        u->block_usec = MAX_BLOCK_USEC;
++    if (u->block_usec < RETRY_USEC * 2)
++        u->block_usec = RETRY_USEC * 2;
++
++    sink_recalculate_max_request_and_rewind(s);
++}
++
++static void sink_reconfigure_cb(pa_sink *s, pa_sample_spec *spec, bool passthrough) {
++    struct userdata *u = s->userdata;
++
++    pa_assert(u);
++
++    /* AAudio 流已按固定格式打开，无法真重配；保持自己的 spec 并回写，
++       让 PA 侧继续按我们的格式做重采样 */
++    *spec = u->ss;
++    s->sample_spec = u->ss;
++
++    pa_log_debug("AAudio sink: reconfigure requested, keeping %s %uch %uHz",
++                 pa_sample_format_to_string(u->ss.format),
++                 (unsigned) u->ss.channels, (unsigned) u->ss.rate);
++}
++
++static void thread_func(void *userdata) {
++    struct userdata *u = userdata;
++
++    pa_assert(u);
++
++    pa_log_debug("Thread starting up");
++
++    pa_thread_mq_install(&u->thread_mq);
++
++    u->timestamp = pa_rtclock_now();
++
++    for (;;) {
++        pa_usec_t now = 0;
++        int ret;
++
++        if (PA_SINK_IS_OPENED(u->sink->thread_info.state))
++            now = pa_rtclock_now();
++
++        if (PA_UNLIKELY(u->sink->thread_info.rewind_requested))
++            pa_sink_process_rewind(u->sink, 0);   /* 不支持 rewind，直接清掉 */
++
++        if (PA_SINK_IS_OPENED(u->sink->thread_info.state)) {
++            if (u->timestamp <= now) {
++                if (stream_can_write(u))
++                    process_render(u, now);
++                else
++                    /* 流还没 STARTED 时短等重试；已经死掉则按块长等待，
++                       等主线程重建流，不要高频空转 */
++                    u->timestamp = now + (pa_atomic_load(&u->stream_dead) ? u->block_usec : RETRY_USEC);
++
++                if (u->timestamp < now + RETRY_USEC)
++                    u->timestamp = now + RETRY_USEC;
++            }
++
++            pa_rtpoll_set_timer_absolute(u->rtpoll, u->timestamp);
++        } else
++            pa_rtpoll_set_timer_disabled(u->rtpoll);
++
++        /* Hmm, nothing to do. Let's sleep */
++        if ((ret = pa_rtpoll_run(u->rtpoll)) < 0)
++            goto fail;
++
++        if (ret == 0)
++            goto finish;
++    }
++
++fail:
++    /* 非正常退出：继续处理消息直到收到 SHUTDOWN，让主线程完成卸载 */
++    pa_asyncmsgq_post(u->thread_mq.outq, PA_MSGOBJECT(u->core),
++                      PA_CORE_MESSAGE_UNLOAD_MODULE, u->module, 0, NULL, NULL);
++    pa_asyncmsgq_wait_for(u->thread_mq.inq, PA_MESSAGE_SHUTDOWN);
++
++finish:
++    pa_log_debug("Thread shutting down");
++}
++
++/* ---------------- 主线程侧 ---------------- */
++
++/* 重建失败后的重试间隔：给设备一个回来的时间，也防止 tight loop 反复 openStream */
++#define REBUILD_RETRY_USEC (1 * PA_USEC_PER_SEC)
++
++static void arm_rebuild_retry(struct userdata *u) {
++    struct timeval tv;
++
++    if (!u->rebuild_timer)
++        return;
++
++    pa_gettimeofday(&tv);
++    pa_timeval_add(&tv, REBUILD_RETRY_USEC);
++    u->core->mainloop->time_restart(u->rebuild_timer, &tv);
++}
++
++/*
++ * 关闭死流并重建，只在主线程调用。
++ *
++ * 和 RT 线程的约定：RT 在写失败时先置 stream_dead=1 再返回，之后所有会
++ * 触碰 u->stream 的入口（stream_can_write / aaudio_write_all / process_render）
++ * 都先检查这个标志并让路。所以主线程 close 时不会有人在用这条流。
++ */
++static void rebuild_stream(struct userdata *u) {
++    uint32_t old_rate;
++
++    pa_assert(u);
++
++    if (!u->sink || pa_atomic_load(&u->shutdown))
++        return;
++    if (!pa_atomic_load(&u->stream_dead))
++        return;
++
++    /* 取消可能还挂着的重试 */
++    if (u->rebuild_timer)
++        u->core->mainloop->time_restart(u->rebuild_timer, NULL);
++
++    old_rate = u->ss.rate;
++
++    pa_log_info("AAudio sink: rebuilding dead stream");
++    aaudio_close_stream(u);
++
++    if (pa_open_aaudio_stream(u) < 0) {
++        /* 设备还没回来：保持 stream_dead=1，1 秒后再试，绝不紧循环重开 */
++        pa_log("AAudio sink: rebuild failed, retry in 1s");
++        arm_rebuild_retry(u);
++        return;
++    }
++
++    pa_atomic_store(&u->stream_dead, 0);
++
++    if (u->ss.rate != old_rate) {
++        /* 新流采样率和原来不一致：必须让 core 重新协商，
++           否则后面按旧的 sample_spec 换算时间轴会算错 */
++        u->sink->alternate_sample_rate = u->ss.rate;
++        pa_sink_reconfigure(u->sink, &u->ss, false);
++        u->sink->default_sample_rate = u->ss.rate;
++    }
++}
++
++static void rebuild_timer_cb(pa_mainloop_api *a, pa_time_event *e, const struct timeval *tv, void *userdata) {
++    struct userdata *u = userdata;
++
++    pa_assert(u);
++
++    /* 一次性事件，先关掉 */
++    a->time_restart(e, NULL);
++
++    rebuild_stream(u);
++}
++
++static void rebuild_defer_cb(pa_mainloop_api *a, pa_defer_event *e, void *userdata) {
++    struct userdata *u = userdata;
++
++    pa_assert(u);
++
++    a->defer_enable(e, 0);
++
++    rebuild_stream(u);
++}
++
++/* 主线程的状态回调：不在状态迁移过程中重入重建（容易和 core 的状态机打架），
++   只把活交给 defer，下一个主循环迭代再执行 */
++static int sink_set_state_in_main_thread_cb(pa_sink *s, pa_sink_state_t state, pa_suspend_cause_t suspend_cause) {
++    struct userdata *u = s->userdata;
++
++    pa_assert(u);
++
++    if (pa_atomic_load(&u->shutdown))
++        return 0;
++
++    if (PA_SINK_IS_OPENED(state) && pa_atomic_load(&u->stream_dead) && u->rebuild_defer)
++        u->core->mainloop->defer_enable(u->rebuild_defer, 1);
++
++    return 0;
++}
++
++/* ---------------- 模块入口 ---------------- */
++
++int pa__init(pa_module *m) {
++    struct userdata *u = NULL;
++    pa_sample_spec ss;
++    pa_channel_map map;
++    pa_modargs *ma = NULL;
++    pa_sink_new_data data;
++    size_t nbytes;
++
++    pa_assert(m);
++
++    if (!(ma = pa_modargs_new(m->argument, valid_modargs))) {
++        pa_log("Failed to parse module arguments.");
++        goto fail;
++    }
++
++    ss = m->core->default_sample_spec;
++    map = m->core->default_channel_map;
++    if (pa_modargs_get_sample_spec_and_channel_map(ma, &ss, &map, PA_CHANNEL_MAP_DEFAULT) < 0) {
++        pa_log("Invalid sample format specification or channel map");
++        goto fail;
++    }
++
++    m->userdata = u = pa_xnew0(struct userdata, 1);
++    u->core = m->core;
++    u->module = m;
++    u->ss = ss;
++    u->rtpoll = pa_rtpoll_new();
++    if (!u->rtpoll) {
++        pa_log("pa_rtpoll_new() failed.");
++        goto fail;
++    }
++    u->block_usec = DEFAULT_BLOCK_USEC;
++    u->write_timeout_usec = DEFAULT_WRITE_TIMEOUT_USEC;
++
++    pa_atomic_store(&u->shutdown, 0);
++    pa_atomic_store(&u->stream_dead, 0);
++
++    pa_modargs_get_value_u32(ma, "latency", &u->latency_ms);
++    if (u->latency_ms > 0) {
++        u->block_usec = (pa_usec_t) u->latency_ms * PA_USEC_PER_MSEC;
++        if (u->block_usec > MAX_BLOCK_USEC)
++            u->block_usec = MAX_BLOCK_USEC;
++    }
++
++    /* pm 是相对 AAUDIO_PERFORMANCE_MODE_NONE 的偏移，和旧模块保持一致：
++       0 = NONE（常规路径），2 = LOW_LATENCY。
++       AAudio 的枚举是 NONE=10 / POWER_SAVING=11 / LOW_LATENCY=12，
++       超出 0..2 会传进一个非法枚举值，openStream 直接报错，这里先夹住。 */
++    u->pm = 0;
++    pa_modargs_get_value_u32(ma, "pm", &u->pm);
++    if (u->pm > AAUDIO_PERFORMANCE_MODE_LOW_LATENCY - AAUDIO_PERFORMANCE_MODE_NONE) {
++        pa_log("pm=%u out of range, clamped to 2 (low_latency)", u->pm);
++        u->pm = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY - AAUDIO_PERFORMANCE_MODE_NONE;
++    }
++
++    pa_modargs_get_value_u32(ma, "buffer_frames", &u->buffer_frames);
++    pa_modargs_get_value_u32(ma, "write_timeout_usec", &u->write_timeout_usec);
++    if (u->write_timeout_usec == 0)
++        u->write_timeout_usec = DEFAULT_WRITE_TIMEOUT_USEC;
++    /* 单次 write 就是在 IO 线程里阻塞，超时给太大会让 RT 线程长时间无法应答
++       SET_STATE / SHUTDOWN，表现为卸载卡死。上限夹到 250ms。 */
++    if (u->write_timeout_usec > MAX_WRITE_TIMEOUT_USEC) {
++        pa_log("write_timeout_usec=%u too large, clamped to %u",
++               u->write_timeout_usec, (unsigned) MAX_WRITE_TIMEOUT_USEC);
++        u->write_timeout_usec = MAX_WRITE_TIMEOUT_USEC;
++    }
++
++    if (pa_thread_mq_init(&u->thread_mq, m->core->mainloop, u->rtpoll) < 0) {
++        pa_log("pa_thread_mq_init() failed.");
++        goto fail;
++    }
++    u->mq_inited = true;
++
++    if (pa_open_aaudio_stream(u) < 0)
++        goto fail;
++
++    pa_sink_new_data_init(&data);
++    data.driver = __FILE__;
++    data.module = m;
++    pa_sink_new_data_set_name(&data, pa_modargs_get_value(ma, "sink_name", DEFAULT_SINK_NAME));
++    pa_sink_new_data_set_sample_spec(&data, &u->ss);
++    pa_sink_new_data_set_alternate_sample_rate(&data, u->ss.rate);
++    pa_sink_new_data_set_channel_map(&data, &map);
++    pa_proplist_sets(data.proplist, PA_PROP_DEVICE_DESCRIPTION, _("AAudio Output (write)"));
++    pa_proplist_sets(data.proplist, PA_PROP_DEVICE_CLASS, "abstract");
++
++    if (pa_modargs_get_proplist(ma, "sink_properties", data.proplist, PA_UPDATE_REPLACE) < 0) {
++        pa_log("Invalid properties");
++        pa_sink_new_data_done(&data);
++        goto fail;
++    }
++
++    u->sink = pa_sink_new(m->core, &data, PA_SINK_LATENCY | PA_SINK_DYNAMIC_LATENCY);
++    pa_sink_new_data_done(&data);
++
++    if (!u->sink) {
++        pa_log("Failed to create sink object.");
++        goto fail;
++    }
++
++    u->sink->parent.process_msg = sink_process_msg;
++    u->sink->set_state_in_main_thread = sink_set_state_in_main_thread_cb;
++    u->sink->set_state_in_io_thread = sink_set_state_in_io_thread_cb;
++    u->sink->update_requested_latency = sink_update_requested_latency_cb;
++    u->sink->reconfigure = sink_reconfigure_cb;
++    u->sink->userdata = u;
++
++    pa_sink_set_asyncmsgq(u->sink, u->thread_mq.inq);
++    pa_sink_set_rtpoll(u->sink, u->rtpoll);
++
++    nbytes = pa_usec_to_bytes(u->block_usec, &u->sink->sample_spec);
++    if (nbytes < u->frame_size)
++        nbytes = u->frame_size;
++
++    pa_sink_set_max_rewind(u->sink, 0);          /* 常规写模式不支持 rewind */
++    pa_sink_set_max_request(u->sink, nbytes);
++    pa_sink_set_latency_range(u->sink, 0, u->block_usec);
++
++    /* 供 IO 线程请求主线程重建流用（defer 负责立即尝试，time 事件负责失败后重试） */
++    u->rebuild_defer = m->core->mainloop->defer_new(m->core->mainloop, rebuild_defer_cb, u);
++    if (!u->rebuild_defer) {
++        pa_log("Failed to create defer event.");
++        goto fail;
++    }
++    m->core->mainloop->defer_enable(u->rebuild_defer, 0);
++
++    u->rebuild_timer = m->core->mainloop->time_new(m->core->mainloop, NULL, rebuild_timer_cb, u);
++    if (!u->rebuild_timer) {
++        pa_log("Failed to create timer event.");
++        goto fail;
++    }
++
++    if (!(u->thread = pa_thread_new("aaudio-sink", thread_func, u))) {
++        pa_log("Failed to create thread.");
++        goto fail;
++    }
++
++    pa_sink_put(u->sink);
++
++    pa_modargs_free(ma);
++
++    return 0;
++
++fail:
++    if (ma)
++        pa_modargs_free(ma);
++
++    pa__done(m);
++
++    return -1;
++}
++
++int pa__get_n_used(pa_module *m) {
++    struct userdata *u;
++
++    pa_assert(m);
++    pa_assert_se(u = m->userdata);
++
++    return pa_sink_linked_by(u->sink);
++}
++
++void pa__done(pa_module *m) {
++    struct userdata *u;
++
++    pa_assert(m);
++
++    if (!(u = m->userdata))
++        return;
++
++    /* 1) 先立旗：此后任何回调 / defer 都不再碰 PA 对象，IO 线程也不再写流 */
++    pa_atomic_store(&u->shutdown, 1);
++
++    if (u->rebuild_defer) {
++        m->core->mainloop->defer_free(u->rebuild_defer);
++        u->rebuild_defer = NULL;
++    }
++
++    if (u->rebuild_timer) {
++        m->core->mainloop->time_free(u->rebuild_timer);
++        u->rebuild_timer = NULL;
++    }
++
++    /* 2) 摘掉 sink：IO 线程仍然活着，能应答 SET_STATE，不会再冒出新数据。
++          若 IO 线程没建起来（init 失败路径），必须先摘 asyncmsgq，
++          否则 pa_sink_unlink() 里那条 asyncmsgq_send 会等一个永远没人处理的消息
++          —— 直接的死锁。 */
++    if (u->sink) {
++        if (!u->thread)
++            pa_sink_set_asyncmsgq(u->sink, NULL);
++
++        pa_sink_unlink(u->sink);
++    }
++
++    /* 3) 停流。此时没有 data callback，唯一写者是 RT 线程；
++       unlink 时的 SET_STATE 已经让 IO 线程把流停在 STOPPED，
++       这里只是兜底再确认一次，超时给足，别在半路 close。 */
++    stream_stop_and_wait(u, 2 * PA_USEC_PER_SEC);
++
++    /* 4) 停 RT 线程，顺序与 module-null-sink 一致 */
++    if (u->thread) {
++        pa_asyncmsgq_send(u->thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
++        pa_thread_free(u->thread);
++        u->thread = NULL;
++    }
++
++    /* 5) 线程已退出，这时才能拆线程消息队列 */
++    if (u->mq_inited) {
++        pa_thread_mq_done(&u->thread_mq);
++        u->mq_inited = false;
++    }
++
++    /* 6) 没有并发写者了，close 才是安全的 */
++    aaudio_close_stream(u);
++
++    /* 7) sink 的 thread_info 还引用 rtpoll，所以必须先在 sink 之后释放 rtpoll */
++    if (u->sink) {
++        pa_sink_unref(u->sink);
++        u->sink = NULL;
++    }
++
++    if (u->rtpoll) {
++        pa_rtpoll_free(u->rtpoll);
++        u->rtpoll = NULL;
++    }
++
++    pa_xfree(u);
++    m->userdata = NULL;
++}
+diff --git a/src/pulse/version.h.in b/src/pulse/version.h.in
+index e8c1e6d..eb2e1fd 100644
+--- a/src/pulse/version.h.in
++++ b/src/pulse/version.h.in
+@@ -33,7 +33,7 @@ PA_C_DECL_BEGIN
+ /** Return the version of the header files. Keep in mind that this is
+ a macro and not a function, so it is impossible to get the pointer of
+ it. */
+-#define pa_get_headers_version() ("@PA_MAJOR@.@PA_MINOR@.0")
++#define pa_get_headers_version() (@PACKAGE_VERSION@)
+ 
+ /** Return the version of the library the current application is
+  * linked to. */
+diff --git a/src/pulsecore/meson.build b/src/pulsecore/meson.build
+index b37fec4..70bf3f1 100644
+--- a/src/pulsecore/meson.build
++++ b/src/pulsecore/meson.build
+@@ -135,18 +135,6 @@ if dbus_dep.found()
+   ]
+ endif
+ 
+-if samplerate_dep.found()
+-  libpulsecore_sources += ['resampler/libsamplerate.c']
+-endif
+-
+-if soxr_dep.found()
+-  libpulsecore_sources += ['resampler/soxr.c']
+-endif
+-
+-if speex_dep.found()
+-  libpulsecore_sources += ['resampler/speex.c']
+-endif
+-
+ if x11_dep.found()
+   libpulsecore_sources += ['x11wrap.c']
+   libpulsecore_headers += ['x11wrap.h']
+@@ -154,22 +142,6 @@ endif
+ 
+ orc_sources = []
+ orc_headers = []
+-if have_orcc
+-  orcsrc = 'svolume'
+-  orc_h = custom_target(orcsrc + '-orc-gen.h',
+-    input : orcsrc + '.orc',
+-    output : orcsrc + '-orc-gen.h',
+-    command : orcc_args + ['--header', '-o', '@OUTPUT@', '@INPUT@']
+-  )
+-  orc_c = custom_target(orcsrc + '-orc-gen.c',
+-    input : orcsrc + '.orc',
+-    output : orcsrc + '-orc-gen.c',
+-    command : orcc_args + ['--implementation', '-o', '@OUTPUT@', '@INPUT@']
+-  )
+-  orc_sources = [orc_c, 'svolume_orc.c']
+-  orc_headers = [orc_h]
+-endif
+-
+ # FIXME: walk through dependencies and add files
+ 
+ # FIXME: SIMD support (ORC)
+@@ -224,7 +196,7 @@ libpulsecore = shared_library('pulsecore-' + pa_version_major_minor,
+   install_rpath : privlibdir,
+   install_dir : privlibdir,
+   link_with : libpulsecore_simd_lib,
+-  dependencies : [libm_dep, libpulsecommon_dep, ltdl_dep, shm_dep, sndfile_dep, database_dep, dbus_dep, libatomic_ops_dep, orc_dep, samplerate_dep, soxr_dep, speex_dep, x11_dep, libsystemd_dep, libintl_dep, platform_dep, tcpwrap_dep, platform_socket_dep,],
++  dependencies : [libm_dep, libpulsecommon_dep, ltdl_dep, shm_dep, sndfile_dep, database_dep, dbus_dep, libatomic_ops_dep, x11_dep, libintl_dep, platform_dep, platform_socket_dep],
+   implicit_include_directories : false)
+ 
+ libpulsecore_dep = declare_dependency(link_with: libpulsecore)
+@@ -232,19 +204,6 @@ libpulsecore_dep = declare_dependency(link_with: libpulsecore)
+ # Internal libraries for modules
+ # TODO: understand 'c_args' and 'dependencies' better, maybe we can remove some
+ 
+-libavahi_wrap = shared_library('avahi-wrap',
+-  'avahi-wrap.c',
+-  'avahi-wrap.h',
+-  c_args : [pa_c_args, server_c_args, database_c_args],
+-  link_args : [nodelete_link_args],
+-  include_directories : [configinc, topinc],
+-  dependencies : [libpulse_dep, libpulsecommon_dep, libpulsecore_dep, avahi_dep],
+-  implicit_include_directories : false, # pulsecore/poll.h <vs> /usr/include/poll.h
+-  install : true,
+-  install_rpath : privlibdir,
+-  install_dir : modlibexecdir,
+-)
+-
+ libcli = shared_library('cli',
+   'cli.c',
+   'cli.h',
+diff --git a/src/utils/meson.build b/src/utils/meson.build
+index 8496d0b..2f00796 100644
+--- a/src/utils/meson.build
++++ b/src/utils/meson.build
+@@ -73,9 +73,6 @@ if get_option('daemon')
+     )
+   endif
+ 
+-  if dbus_dep.found() and fftw_dep.found()
+-    install_data('qpaeq', install_dir : bindir)
+-  endif
+ endif
+ 
+ if get_option('client')
+@@ -95,31 +92,5 @@ if get_option('client')
+     )
+   endif
+ 
+-  if cdata.has('HAVE_OSS_WRAPPER')
+-    libpulsecommon_sources = [
+-      'padsp.c',
+-    ]
+-
+-    libpulsedsp = shared_library('pulsedsp',
+-      libpulsecommon_sources,
+-      install: true,
+-      install_dir : padsplibdir,
+-      install_rpath : privlibdir,
+-      include_directories : [configinc, topinc],
+-      link_with : [libpulsecommon, libpulse],
+-      link_args : [nodelete_link_args],
+-      dependencies: [thread_dep, dl_dep],
+-      c_args : [pa_c_args, '-Wno-nonnull-compare']
+-    )
+-
+-    configure_file(
+-      input : 'padsp.in',
+-      output : 'padsp',
+-      configuration : cdata,
+-      install : true,
+-      install_dir : bindir,
+-    )
+-  endif
+-
+   install_data('pa-info', install_dir : bindir)
+ endif
