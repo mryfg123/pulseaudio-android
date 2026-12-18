@@ -115,6 +115,8 @@ struct userdata {
     size_t frame_size;
     pa_usec_t block_usec;         /* 当前目标缓冲深度 */
     pa_usec_t timestamp;          /* 已交给 AAudio 的音频“播完”时刻 */
+    pa_usec_t last_start_usec;    /* 上次 requestStart 的时刻，用于限速 */
+    pa_memchunk memchunk;         /* 已从 PA 取到、但还没写进 AAudio 的尾巴 */
 
     AAudioStreamBuilder *builder;
     AAudioStream *stream;
@@ -274,9 +276,19 @@ static bool stream_stop_and_wait(struct userdata *u, pa_usec_t timeout_usec) {
     return false;
 }
 
-/* 只有 STARTED 状态才能 write；STARTING / PAUSED / STOPPED 一律先跳过 */
+/* 只有 STARTED 状态才能 write。OPEN / STOPPED / STOPPING / PAUSED / PAUSING
+   都还没在跑，统一尝试 requestStart 拉回 STARTED；CLOSED / CLOSING /
+   DISCONNECTED 视为死流，标记重建。
+
+   注意：这里不能只处理 OPEN。流只要被 stop 过一次（sink 挂起，或 AAudio 侧
+   因 underrun / 路由切换自行停止），状态就是 STOPPED，之后再没有任何路径会
+   把它拉起来 —— sink 永远不调 pa_sink_render()，sink-input 的队列一路堆到
+   秒级，表现为“有流、无声音、延迟报几毫秒”。 */
+#define START_RETRY_USEC (100 * PA_USEC_PER_MSEC)
+
 static bool stream_can_write(struct userdata *u) {
     aaudio_stream_state_t st;
+    pa_usec_t now;
 
     if (!u->stream)
         return false;
@@ -287,17 +299,35 @@ static bool stream_can_write(struct userdata *u) {
 
     st = AAudioStream_getState(u->stream);
 
-    if (st == AAUDIO_STREAM_STATE_OPEN) {
-        /* 兜底：正常路径由 set_state_in_io_thread 的 resume 分支发起 start。
-           万一那条路径没走到（不同版本回调时序差异），这里补一次，
-           否则流会永远停在 OPEN，sink 一直没声音、线程 5ms 空转一次。
-           requestStart 成功后状态立刻变 STARTING，不会重复调用。 */
-        if (AAudioStream_requestStart(u->stream) != AAUDIO_OK)
-            pa_log_debug("AAudio sink: lazy requestStart failed");
+    if (st == AAUDIO_STREAM_STATE_STARTED)
+        return true;
+
+    if (st == AAUDIO_STREAM_STATE_STARTING)
+        return false;
+
+    if (st == AAUDIO_STREAM_STATE_CLOSED ||
+        st == AAUDIO_STREAM_STATE_CLOSING ||
+        st == AAUDIO_STREAM_STATE_DISCONNECTED) {
+        pa_log_info("AAudio sink: stream unusable (state=%d), requesting rebuild", (int) st);
+        pa_atomic_store(&u->stream_dead, 1);
+        if (!pa_atomic_load(&u->shutdown) && u->rebuild_defer)
+            u->core->mainloop->defer_enable(u->rebuild_defer, 1);
         return false;
     }
 
-    return st == AAUDIO_STREAM_STATE_STARTED;
+    /* OPEN / STOPPED / STOPPING / PAUSED / PAUSING：补一次 start，限速防止
+       在 RT 线程里每 5ms 撞一次 AAudio。 */
+    now = pa_rtclock_now();
+    if (u->last_start_usec != 0 && now - u->last_start_usec < START_RETRY_USEC)
+        return false;
+    u->last_start_usec = now;
+
+    if (AAudioStream_requestStart(u->stream) == AAUDIO_OK)
+        pa_log_info("AAudio sink: requestStart from state %d", (int) st);
+    else
+        pa_log_debug("AAudio sink: requestStart failed (state=%d)", (int) st);
+
+    return false;
 }
 
 /*
@@ -370,7 +400,7 @@ static int sink_process_msg(pa_msgobject *o, int code, void *data, int64_t offse
             pa_usec_t now;
 
             now = pa_rtclock_now();
-            *((pa_usec_t *) data) = u->timestamp > now ? u->timestamp - now : 0;
+            *((int64_t *) data) = (int64_t) u->timestamp - (int64_t) now;
 
             return 0;
         }
@@ -394,21 +424,69 @@ static void sink_recalculate_max_request_and_rewind(pa_sink *s) {
     if (nbytes < align)
         nbytes = align;
 
-    /* 常规写模式不做 rewind：数据已经交给 AAudio，拿不回来 */
-    pa_sink_set_max_rewind_within_thread(s, 0);
+    /* 与 module-null-sink 保持一致：rewind 能力声明为 block_usec，
+       实际 rewind 走 process_rewind() 调整虚拟时间轴 */
+    pa_sink_set_max_rewind_within_thread(s, nbytes);
     pa_sink_set_max_request_within_thread(s, nbytes);
 }
 
 /*
- * 从 PA 拉数据，再写进 AAudio。
- * 结构与 module-null-sink 的 process_render() 一致，只是最后一步不同：
- * null-sink 把 chunk 丢掉，这里把 chunk 写进硬件。
+ * 与 module-null-sink 完全一致的 rewind 处理：rewind_requested 时把
+ * 已声明“已消耗”的虚拟时间轴往回拨，最多拨到当前时间点为止。
  */
+static void process_rewind(struct userdata *u, pa_usec_t now) {
+    size_t rewind_nbytes, in_buffer;
+    pa_usec_t delay;
+
+    pa_assert(u);
+
+    rewind_nbytes = u->sink->thread_info.rewind_nbytes;
+
+    if (!PA_SINK_IS_OPENED(u->sink->thread_info.state) || rewind_nbytes <= 0)
+        goto do_nothing;
+
+    if (u->timestamp <= now)
+        goto do_nothing;
+
+    delay = u->timestamp - now;
+    in_buffer = pa_usec_to_bytes(delay, &u->sink->sample_spec);
+
+    if (in_buffer <= 0)
+        goto do_nothing;
+
+    if (rewind_nbytes > in_buffer)
+        rewind_nbytes = in_buffer;
+
+    pa_sink_process_rewind(u->sink, rewind_nbytes);
+    u->timestamp -= pa_bytes_to_usec(rewind_nbytes, &u->sink->sample_spec);
+
+    pa_log_debug("AAudio sink: rewound %lu bytes", (unsigned long) rewind_nbytes);
+    return;
+
+do_nothing:
+    pa_sink_process_rewind(u->sink, 0);
+}
+
+/*
+ * 从 PA 拉数据，再写进 AAudio。
+ *
+ * 和 module-null-sink 的关键区别：null-sink 把 chunk 直接扔掉，所以“取多少 =
+ * 消耗多少”。这里要靠 AAudio 真正把字节吃掉，写不完的部分必须留着下一轮继续，
+ * 不能丢弃 —— 一旦丢弃，向 PA 取数的速率就会高于实际播放速率，客户端的
+ * memblockq 会被反复拉空，日志里刷满
+ * "Requesting rewind due to end of underrun"，播放也会被撕成碎片。
+ */
+static void drop_pending(struct userdata *u) {
+    if (u->memchunk.memblock) {
+        pa_memblock_unref(u->memchunk.memblock);
+        pa_memchunk_reset(&u->memchunk);
+    }
+}
+
 static void process_render(struct userdata *u, pa_usec_t now) {
     pa_assert(u);
 
     while (u->timestamp < now + u->block_usec) {
-        pa_memchunk chunk;
         size_t request_size, align;
         pa_usec_t adv;
         int written;
@@ -416,29 +494,31 @@ static void process_render(struct userdata *u, pa_usec_t now) {
         if (PA_UNLIKELY(pa_atomic_load(&u->shutdown)))
             return;
 
-        request_size = pa_usec_to_bytes(now + u->block_usec - u->timestamp, &u->sink->sample_spec);
-        request_size = PA_MIN(request_size, u->sink->thread_info.max_request);
+        if (!u->memchunk.memblock) {
+            request_size = pa_usec_to_bytes(now + u->block_usec - u->timestamp, &u->sink->sample_spec);
+            request_size = PA_MIN(request_size, u->sink->thread_info.max_request);
 
-        align = u->frame_size > 0 ? u->frame_size : 1;
-        request_size = (request_size / align) * align;
-        if (request_size < align)
-            request_size = align;
+            align = u->frame_size > 0 ? u->frame_size : 1;
+            request_size = (request_size / align) * align;
+            if (request_size < align)
+                request_size = align;
 
-        pa_sink_render(u->sink, request_size, &chunk);
-        if (!chunk.memblock) {
-            u->timestamp = now + RETRY_USEC;
-            return;
+            pa_sink_render(u->sink, request_size, &u->memchunk);
+            if (!u->memchunk.memblock) {
+                u->timestamp = now + RETRY_USEC;
+                return;
+            }
         }
 
         written = aaudio_write_all(u,
-                                   (const uint8_t *) pa_memblock_acquire(chunk.memblock) + chunk.index,
-                                   chunk.length);
-        pa_memblock_release(chunk.memblock);
-        pa_memblock_unref(chunk.memblock);
+                                   (const uint8_t *) pa_memblock_acquire(u->memchunk.memblock) + u->memchunk.index,
+                                   u->memchunk.length);
+        pa_memblock_release(u->memchunk.memblock);
 
         if (written < 0) {
             /* 硬错误：标记后请主线程重建流，RT 线程马上收手，不再碰这条流 */
             pa_log_info("AAudio sink: write failed, requesting stream rebuild");
+            drop_pending(u);
             pa_atomic_store(&u->stream_dead, 1);
             /* shutdown 之后 defer 事件可能已被释放，必须先看标志再碰指针 */
             if (!pa_atomic_load(&u->shutdown) && u->rebuild_defer)
@@ -448,10 +528,13 @@ static void process_render(struct userdata *u, pa_usec_t now) {
         }
 
         if (written == 0) {
-            /* 一点都没写进去（缓冲满 / 尚未 STARTED），稍后退避重试，别忙等 */
+            /* 一点都没写进去（缓冲满 / 尚未 STARTED）：数据留着，稍后退避重试 */
             u->timestamp = now + RETRY_USEC;
             return;
         }
+
+        u->memchunk.index += (size_t) written;
+        u->memchunk.length -= (size_t) written;
 
         /* 写入量换算成时间前进量。理论上至少一帧 > 1us；万一取整成 0，
            这里兜底成 1us，保证 while 的推进条件一定成立 —— 这是防死循环的关键。 */
@@ -460,9 +543,12 @@ static void process_render(struct userdata *u, pa_usec_t now) {
             adv = 1;
         u->timestamp += adv;
 
-        if ((size_t) written < chunk.length)
-            /* 部分写入：本轮结束，剩下的下一轮继续 */
+        if (u->memchunk.length > 0)
+            /* 部分写入：剩下的下一轮接着写，绝不丢 */
             return;
+
+        pa_memblock_unref(u->memchunk.memblock);
+        pa_memchunk_reset(&u->memchunk);
     }
 }
 
@@ -476,6 +562,7 @@ static int sink_set_state_in_io_thread_cb(pa_sink *s, pa_sink_state_t new_state,
         if (PA_SINK_IS_OPENED(new_state)) {
             /* 从挂起恢复：把时间轴对齐到现在，不要“补播”挂起期间的数据 */
             u->timestamp = pa_rtclock_now();
+            u->last_start_usec = 0;
 
             if (!pa_atomic_load(&u->stream_dead) && u->stream) {
                 /* 流已经死掉就不去 start 它，交给主线程的 rebuild 路径处理，
@@ -496,6 +583,7 @@ static int sink_set_state_in_io_thread_cb(pa_sink *s, pa_sink_state_t new_state,
 
         /* 挂起 / 卸载：只 stop，不 close（close 只出现在卸载和流重建两处） */
         u->timestamp = pa_rtclock_now();
+        drop_pending(u);           /* 尾巴已经过期，恢复后从新数据开始 */
         stream_stop_and_wait(u, 100 * PA_USEC_PER_MSEC);
         pa_log_info("AAudio sink: Suspended (STOPPED, stream kept open)");
     }
@@ -556,7 +644,7 @@ static void thread_func(void *userdata) {
             now = pa_rtclock_now();
 
         if (PA_UNLIKELY(u->sink->thread_info.rewind_requested))
-            pa_sink_process_rewind(u->sink, 0);   /* 不支持 rewind，直接清掉 */
+            process_rewind(u, now);
 
         if (PA_SINK_IS_OPENED(u->sink->thread_info.state)) {
             if (u->timestamp <= now) {
@@ -806,7 +894,7 @@ int pa__init(pa_module *m) {
     if (nbytes < u->frame_size)
         nbytes = u->frame_size;
 
-    pa_sink_set_max_rewind(u->sink, 0);          /* 常规写模式不支持 rewind */
+    pa_sink_set_max_rewind(u->sink, nbytes);
     pa_sink_set_max_request(u->sink, nbytes);
     pa_sink_set_latency_range(u->sink, 0, u->block_usec);
 
@@ -860,6 +948,8 @@ void pa__done(pa_module *m) {
 
     if (!(u = m->userdata))
         return;
+
+    drop_pending(u);
 
     /* 1) 先立旗：此后任何回调 / defer 都不再碰 PA 对象，IO 线程也不再写流 */
     pa_atomic_store(&u->shutdown, 1);
