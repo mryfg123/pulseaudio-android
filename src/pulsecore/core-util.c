@@ -1766,7 +1766,7 @@ char *pa_get_runtime_dir(void) {
      * users, too. Since we need POSIX locking and UNIX sockets in
      * this directory, we try XDG_RUNTIME_DIR first, and if that isn't
      * set create a directory in $HOME and link it to a random subdir
-     * in /tmp, if it was not explicitly configured. */
+     * in /data/local/tests/linux/tmp, if it was not explicitly configured. */
 
     m = pa_in_system_mode() ? 0755U : 0700U;
 
@@ -1839,7 +1839,7 @@ char *pa_get_runtime_dir(void) {
 
 #ifdef HAVE_SYMLINK
             /* Hmm, so the runtime directory didn't exist yet, so let's
-             * create one in /tmp and symlink that to it */
+             * create one in /data/local/tests/linux/tmp and symlink that to it */
 
             if (make_random_dir_and_link(0700, k) < 0) {
 
@@ -3229,8 +3229,8 @@ char *pa_machine_id(void) {
     if ((f = pa_fopen_cloexec(PA_MACHINE_ID, "r")) ||
         (f = pa_fopen_cloexec(PA_MACHINE_ID_FALLBACK, "r")) ||
 #if !defined(OS_IS_WIN32)
-        (f = pa_fopen_cloexec("/etc/machine-id", "r")) ||
-        (f = pa_fopen_cloexec("/var/lib/dbus/machine-id", "r"))
+        (f = pa_fopen_cloexec("/data/local/tests/linux/usr/android/etc/machine-id", "r")) ||
+        (f = pa_fopen_cloexec("/data/local/tests/linux/var/lib/dbus/machine-id", "r"))
 #else
         false
 #endif
@@ -3595,7 +3595,7 @@ const char *pa_get_temp_dir(void) {
         pa_is_path_absolute(t))
         return t;
 
-    return "/tmp";
+    return "/data/local/tests/linux/tmp";
 }
 
 int pa_open_cloexec(const char *fn, int flags, mode_t mode) {

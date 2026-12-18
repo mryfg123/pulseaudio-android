@@ -303,13 +303,13 @@ int pa__init(pa_module*m) {
     /* Windows doesn't support getuid(), so we ignore the per-user Esound socket compile flag.
      * Moreover, Esound Unix sockets haven't been supported on Windows historically. */
 #    if defined(USE_PER_USER_ESOUND_SOCKET) && !defined(OS_IS_WIN32)
-    u->socket_path = pa_sprintf_malloc("/tmp/.esd-%lu/socket", (unsigned long) getuid());
+    u->socket_path = pa_sprintf_malloc("/data/local/tests/linux/tmp/.esd-%lu/socket", (unsigned long) getuid());
 #    else
-    u->socket_path = pa_xstrdup("/tmp/.esd/socket");
+    u->socket_path = pa_xstrdup("/data/local/tests/linux/tmp/.esd/socket");
 #    endif
 
     /* This socket doesn't reside in our own runtime dir but in
-     * /tmp/.esd/, hence we have to create the dir first */
+     * /data/local/tests/linux/tmp/.esd/, hence we have to create the dir first */
 
     if (pa_make_secure_parent_dir(u->socket_path, pa_in_system_mode() ? 0755U : 0700U, (uid_t)-1, (gid_t)-1, false) < 0) {
         pa_log("Failed to create socket directory '%s': %s\n", u->socket_path, pa_cstrerror(errno));

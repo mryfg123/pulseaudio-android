@@ -34,7 +34,7 @@ libalsa_util = shared_library('alsa-util',
   include_directories : [configinc, topinc],
   dependencies : [libpulse_dep, libpulsecommon_dep, libpulsecore_dep, alsa_dep, dbus_dep, libatomic_ops_dep, libm_dep, udev_dep, libintl_dep],
   install : true,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
   install_dir : modlibexecdir,
 )
 

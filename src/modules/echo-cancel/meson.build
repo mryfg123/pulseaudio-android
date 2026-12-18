@@ -26,6 +26,6 @@ libwebrtc_util = shared_library('webrtc-util',
   dependencies : [libpulse_dep, libpulsecommon_dep, libpulsecore_dep, libatomic_ops_dep, webrtc_dep, libintl_dep],
   link_args : [nodelete_link_args, ignore_unresolved_symbols_link_args],
   install : true,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
   install_dir : modlibexecdir,
 )

@@ -67,9 +67,20 @@ libexecdir = join_paths(prefix, get_option('libexecdir'))
 mandir = join_paths(prefix, get_option('mandir'))
 datadir = join_paths(prefix, get_option('datadir'))
 localedir = join_paths(prefix, get_option('localedir'))
-localstatedir = join_paths(prefix, get_option('localstatedir'))
-sysconfdir = join_paths(prefix, get_option('sysconfdir'))
+# [android-build] 允许 localstatedir / sysconfdir 传绝对路径（如 -Dlocalstatedir=/data/local/tests/linux/var），
+# 传相对路径（默认 var / etc）时仍然挂在 prefix 下
+localstatedir = get_option('localstatedir')
+if not localstatedir.startswith('/')
+  localstatedir = join_paths(prefix, localstatedir)
+endif
+sysconfdir = get_option('sysconfdir')
+if not sysconfdir.startswith('/')
+  sysconfdir = join_paths(prefix, sysconfdir)
+endif
 privlibdir = join_paths(libdir, 'pulseaudio')
+# [android-build] 依赖库（libdbus-1.so 等第三方 so）装在 libdir，而 PA 自己的内部库在 privlibdir；
+# 所有 ELF 的 install_rpath 都同时带上这两处，保证运行时无需 LD_LIBRARY_PATH 也能解析
+pa_rpath = libdir + ':' + privlibdir
 po_dir = join_paths(meson.current_source_dir(), 'po')
 
 if host_machine.system() == 'windows'

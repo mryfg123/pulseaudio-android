@@ -88,7 +88,7 @@ libpulse = shared_library('pulse',
   c_args : [pa_c_args],
   link_args : [nodelete_link_args, versioning_link_args],
   install : true,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
   dependencies : [libm_dep, thread_dep, libpulsecommon_dep, dbus_dep, dl_dep, iconv_dep, libintl_dep, platform_dep, platform_socket_dep, libatomic_ops_dep],
   implicit_include_directories : false,
   vs_module_defs : 'libpulse.def',
@@ -110,7 +110,7 @@ libpulse_simple = shared_library('pulse-simple',
   include_directories : [configinc, topinc],
   dependencies : [libpulse_dep, libpulsecommon_dep],
   install : true,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
 )
 
 libpulse_simple_dep = declare_dependency(link_with: libpulse_simple)
@@ -125,7 +125,7 @@ if glib_dep.found()
     include_directories : [configinc, topinc],
     dependencies : [libpulse_dep, libpulsecommon_dep, glib_dep],
     install : true,
-    install_rpath : privlibdir,
+    install_rpath : pa_rpath,
   )
 
   libpulse_mainloop_glib_dep = declare_dependency(link_with: libpulse_mainloop_glib)

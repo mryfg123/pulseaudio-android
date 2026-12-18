@@ -28,7 +28,7 @@ librtp = shared_library('rtp',
   include_directories : [configinc, topinc],
   dependencies : [libpulse_dep, libpulsecommon_dep, libpulsecore_dep, libatomic_ops_dep, gst_dep, gstapp_dep, gstrtp_dep, gio_dep],
   install : true,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
   install_dir : modlibexecdir,
 )
 

@@ -39,6 +39,6 @@ libbluez5_util = shared_library('bluez5-util',
   include_directories : [configinc, topinc],
   dependencies : [libpulse_dep, libpulsecommon_dep, libpulsecore_dep, bluez_dep, dbus_dep, sbc_dep, libintl_dep, bluez5_gst_dep, bluez5_gstapp_dep, libm_dep],
   install : true,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
   install_dir : modlibexecdir,
 )

@@ -206,6 +206,7 @@ else
     link_args : [nodelete_link_args],
     install : true,
     install_dir : privlibdir,
+    install_rpath : pa_rpath,
     dependencies : [
       libm_dep, thread_dep, dl_dep, shm_dep, iconv_dep, sndfile_dep, dbus_dep,
       x11_dep, glib_dep.partial_dependency(compile_args: true),

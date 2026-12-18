@@ -15,7 +15,7 @@ libraop_headers = [
 ]
 
 # FIXME: meson doesn't support multiple RPATH arguments currently
-rpath_dirs = join_paths(privlibdir) + ':' + join_paths(modlibexecdir)
+rpath_dirs = join_paths(libdir) + ':' + join_paths(privlibdir) + ':' + join_paths(modlibexecdir)
 
 libraop = shared_library('raop',
   libraop_sources,

@@ -10,7 +10,7 @@ gsettings_helper = executable('gsettings-helper',
   include_directories : [configinc, topinc],
   dependencies : [gio_dep, glib_dep, libpulsecommon_dep, libpulse_dep],
   install_dir : pulselibexecdir,
-  install_rpath : privlibdir,
+  install_rpath : pa_rpath,
   install : true,
 )
 

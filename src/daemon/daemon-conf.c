@@ -119,7 +119,7 @@ static const pa_daemon_conf default_conf = {
    ,.rlimit_nproc = { .value = 0, .is_set = false }
 #endif
 #ifdef RLIMIT_NOFILE
-   ,.rlimit_nofile = { .value = 256, .is_set = true }
+   ,.rlimit_nofile = { .value = 4096, .is_set = true }
 #endif
 #ifdef RLIMIT_MEMLOCK
    ,.rlimit_memlock = { .value = 0, .is_set = false }
