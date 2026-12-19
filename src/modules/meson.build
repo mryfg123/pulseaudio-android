@@ -34,6 +34,7 @@ all_modules = [
   # [android-patch] 两个 AAudio sink：普通（阻塞写）与高级（mmap / 共享缓冲零拷贝）
   [ 'module-aaudio-sink', 'module-aaudio-sink.c', [], [], [aaudio_dep] ],
   [ 'module-aaudio-mmap-sink', 'module-aaudio-mmap-sink.c', [], [], [aaudio_dep] ],
+  [ 'module-aaudio-source', 'module-aaudio-source.c', [], [], [aaudio_dep] ],
   [ 'module-null-source', 'module-null-source.c' ],
   [ 'module-remap-sink', 'module-remap-sink.c' ],
   [ 'module-remap-source', 'module-remap-source.c' ],
