@@ -33,16 +33,17 @@
  *    不使用 error_callback，错误由 AAudioStream_read() 返回值和流状态发现，
  *    不会出现 AAudio 线程跨线程调用 pa_source_suspend() 的断言/死锁问题。
  *
- * 3. 空闲门控（核心需求：空闲时不触发录音 AppOps / 麦克风指示）：
- *    - 模块加载时不打开任何 AAudio 输入流；
- *    - PA source 只有处于 PA_SOURCE_RUNNING（存在活跃录音客户端且未被挂起）时，
- *      才让采集线程 open + requestStart AAudio 输入流；
- *    - 离开 RUNNING（IDLE / SUSPENDED / UNLINKED / 客户端全部退出 / 暂停录音）时，
- *      采集线程立即 requestStop()，等待到 STOPPED（有界超时），然后
- *      AAudioStream_close() 并释放流对象（stream = NULL，流为 CLOSED，不存在于系统中）。
- *      因此在空闲状态下系统里根本不存在打开的 AAudio 输入流，AudioFlinger/AppOps
- *      不会认为本进程仍在录音，麦克风隐私指示也会熄灭。
- *    - 流打开/启动失败或中途断开时按固定退避自动重开，不永久卡死。
+ * 3. 状态门控（正常空闲保持流打开但不启动/不读取；idle 挂起和卸载时关流）：
+ *    - PA_SOURCE_IDLE（常规正常运行空闲状态）：保持 AAudio 流打开但不读取；
+ *      若流尚未打开则打开它（OPEN 状态，不 requestStart），之前 RUNNING 留下的流
+ *      先 requestStop 等到 STOPPED。OPEN/STOPPED（未 STARTED）不会计入 AppOps
+ *      RECORD_AUDIO 时长，也不会点亮麦克风隐私指示；
+ *    - PA_SOURCE_RUNNING（有活跃录音客户端）：确保流已打开，requestStart 后
+ *      AAudioStream_read() 常规拷贝读并投递；
+ *    - PA_SOURCE_SUSPENDED（idle 挂起，如 module-suspend-on-idle）：直接
+ *      requestStop -> 等 STOPPED -> AAudioStream_close()，stream = NULL；
+ *    - 模块卸载（pa__done）：置 shutdown 唤醒采集线程，采集线程关闭流并退出后
+ *      再清理模块；流打开/启动失败或中途断开时按固定退避自动重开，不永久卡死。
  *
  * 4. 延迟：
  *    flags 使用 PA_SOURCE_LATENCY | PA_SOURCE_DYNAMIC_LATENCY（不调用 set_fixed_latency），
@@ -151,7 +152,7 @@ struct userdata {
     uint32_t buffer_capacity_frames;
 
     pa_atomic_t shutdown;          /* 模块销毁中 */
-    pa_atomic_t want_running;      /* PA source 是否处于 RUNNING（决定开/关 AAudio 流） */
+    pa_atomic_t source_state;      /* 当前 PA source 状态（IDLE 保持流不读；SUSPENDED 关流） */
     pa_atomic_t queued_chunks;     /* 已投递到 aaudio_msgq 但尚未处理的 chunk 数 */
     pa_atomic_t latency_usec;      /* 最近一次读取后估算的延迟（微秒） */
 
@@ -210,6 +211,20 @@ static AAudioStream *try_open_input_stream(struct userdata *u, aaudio_input_pres
     return stream;
 }
 
+/* openStream 成功后同步一次客户端状态；刚打开的成功流至少视为 OPEN。 */
+static aaudio_stream_state_t stream_state_after_open(AAudioStream *stream) {
+    aaudio_stream_state_t state = AAudioStream_getState(stream);
+    aaudio_stream_state_t next = state;
+
+    if (AAudioStream_waitForStateChange(stream, AAUDIO_STREAM_STATE_UNKNOWN, &next, 0) == AAUDIO_OK)
+        state = next;
+
+    if (state == AAUDIO_STREAM_STATE_UNINITIALIZED || state == AAUDIO_STREAM_STATE_UNKNOWN)
+        state = AAUDIO_STREAM_STATE_OPEN;
+
+    return state;
+}
+
 /* 采集线程：按 preset 降级顺序打开输入流。 */
 static AAudioStream *open_input_stream_capture(struct userdata *u) {
     static const aaudio_input_preset_t presets[] = {
@@ -237,7 +252,54 @@ static AAudioStream *open_input_stream_capture(struct userdata *u) {
     return NULL;
 }
 
-/* 采集线程：停流并等待 STOPPED（有界），再关闭释放输入流。 */
+static bool stream_state_needs_stop(aaudio_stream_state_t state) {
+    return state == AAUDIO_STREAM_STATE_STARTING ||
+           state == AAUDIO_STREAM_STATE_STARTED ||
+           state == AAUDIO_STREAM_STATE_PAUSING ||
+           state == AAUDIO_STREAM_STATE_PAUSED ||
+           state == AAUDIO_STREAM_STATE_STOPPING ||
+           state == AAUDIO_STREAM_STATE_FLUSHING ||
+           state == AAUDIO_STREAM_STATE_FLUSHED;
+}
+
+/* 采集线程：请求停流并等待到 STOPPED（有界），不关闭流，返回最终流状态。 */
+static aaudio_stream_state_t stop_stream_wait_stopped(AAudioStream *stream, aaudio_stream_state_t state) {
+    aaudio_result_t res;
+    pa_usec_t deadline;
+
+    if (!stream || !stream_state_needs_stop(state))
+        return state;
+
+    res = AAudioStream_requestStop(stream);
+    if (res != AAUDIO_OK)
+        pa_log_debug("AAudioStream_requestStop() returned %d (%s)",
+                     (int) res, AAudio_convertResultToText(res));
+
+    deadline = pa_rtclock_now() + STOP_TIMEOUT_USEC;
+    while (state != AAUDIO_STREAM_STATE_STOPPED &&
+           state != AAUDIO_STREAM_STATE_CLOSED &&
+           state != AAUDIO_STREAM_STATE_DISCONNECTED &&
+           state != AAUDIO_STREAM_STATE_OPEN &&
+           state != AAUDIO_STREAM_STATE_UNINITIALIZED &&
+           state != AAUDIO_STREAM_STATE_UNKNOWN) {
+        aaudio_stream_state_t next = state;
+
+        if (pa_rtclock_now() >= deadline) {
+            pa_log_debug("AAudio input stop timed out (state=%d)", (int) state);
+            break;
+        }
+
+        res = AAudioStream_waitForStateChange(stream, state, &next, 20 * 1000 * 1000);
+        if (res == AAUDIO_OK)
+            state = next;
+        else
+            state = AAudioStream_getState(stream);
+    }
+
+    return state;
+}
+
+/* 采集线程：停流（等待 STOPPED，有界）并关闭释放输入流。 */
 static void close_stream_capture(struct userdata *u, AAudioStream **pstream) {
     AAudioStream *stream;
     aaudio_stream_state_t state;
@@ -251,41 +313,8 @@ static void close_stream_capture(struct userdata *u, AAudioStream **pstream) {
     *pstream = NULL;
 
     state = AAudioStream_getState(stream);
-
-    if (state == AAUDIO_STREAM_STATE_STARTING ||
-        state == AAUDIO_STREAM_STATE_STARTED ||
-        state == AAUDIO_STREAM_STATE_PAUSING ||
-        state == AAUDIO_STREAM_STATE_PAUSED ||
-        state == AAUDIO_STREAM_STATE_STOPPING ||
-        state == AAUDIO_STREAM_STATE_FLUSHING ||
-        state == AAUDIO_STREAM_STATE_FLUSHED) {
-        pa_usec_t deadline = pa_rtclock_now() + STOP_TIMEOUT_USEC;
-
-        res = AAudioStream_requestStop(stream);
-        if (res != AAUDIO_OK)
-            pa_log_debug("AAudioStream_requestStop() returned %d (%s)",
-                         (int) res, AAudio_convertResultToText(res));
-
-        while (state != AAUDIO_STREAM_STATE_STOPPED &&
-               state != AAUDIO_STREAM_STATE_CLOSED &&
-               state != AAUDIO_STREAM_STATE_DISCONNECTED &&
-               state != AAUDIO_STREAM_STATE_OPEN &&
-               state != AAUDIO_STREAM_STATE_UNINITIALIZED &&
-               state != AAUDIO_STREAM_STATE_UNKNOWN) {
-            aaudio_stream_state_t next = state;
-
-            if (pa_rtclock_now() >= deadline) {
-                pa_log_debug("AAudio input stop timed out (state=%d), closing anyway", (int) state);
-                break;
-            }
-
-            res = AAudioStream_waitForStateChange(stream, state, &next, 20 * 1000 * 1000);
-            if (res == AAUDIO_OK)
-                state = next;
-            else
-                state = AAudioStream_getState(stream);
-        }
-    }
+    state = stop_stream_wait_stopped(stream, state);
+    (void) state;
 
     res = AAudioStream_close(stream);
     if (res != AAUDIO_OK)
@@ -319,9 +348,10 @@ static void update_latency_capture(struct userdata *u, AAudioStream *stream) {
 static void capture_thread_func(void *userdata) {
     struct userdata *u = userdata;
     AAudioStream *stream = NULL;
-    aaudio_stream_state_t state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+    aaudio_stream_state_t stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
     pa_usec_t retry_after = 0;
     pa_usec_t start_deadline = 0;
+    bool start_requested = false;
     unsigned zero_reads = 0;
     aaudio_result_t res;
 
@@ -329,156 +359,266 @@ static void capture_thread_func(void *userdata) {
     pa_log_debug("AAudio capture thread starting");
 
     for (;;) {
+        int target;
+
         if (pa_atomic_load(&u->shutdown))
             break;
 
-        /* 空闲（PA source 非 RUNNING）：确保没有打开的 AAudio 输入流 */
-        if (!pa_atomic_load(&u->want_running)) {
-            if (stream) {
-                pa_log_debug("AAudio source idle: stopping and closing input stream");
-                close_stream_capture(u, &stream);
-                state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+        target = pa_atomic_load(&u->source_state);
+
+        /* ---- RUNNING：打开/保持流并启动读取 ---- */
+        if (target == PA_SOURCE_RUNNING) {
+            if (!stream) {
+                if (retry_after > 0 && pa_rtclock_now() < retry_after) {
+                    pa_msleep(20);
+                    continue;
+                }
+                retry_after = 0;
+                start_requested = false;
+
+                stream = open_input_stream_capture(u);
+                if (!stream) {
+                    if (pa_log_ratelimit(PA_LOG_WARN))
+                        pa_log_warn("Failed to open AAudio input stream, will retry.");
+                    retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                    continue;
+                }
+
+                stream_state = stream_state_after_open(stream);
                 zero_reads = 0;
+                start_deadline = 0;
+
+                /* openStream 可能耗时，期间 PA 可能已改变状态：交给下一轮按新状态处理 */
+                if (pa_atomic_load(&u->shutdown) ||
+                    pa_atomic_load(&u->source_state) != PA_SOURCE_RUNNING)
+                    continue;
             }
 
+            if (stream_state == AAUDIO_STREAM_STATE_STARTED) {
+                start_requested = false;
+
+                /* 常规拷贝读，一次读一块（约 10ms） */
+                pa_memblock *b;
+                void *buf;
+                aaudio_result_t got;
+                size_t max_bytes = (size_t) u->frames_per_read * u->frame_size;
+
+                b = pa_memblock_new(u->core->mempool, max_bytes);
+                buf = pa_memblock_acquire(b);
+                got = AAudioStream_read(stream, buf, u->frames_per_read, READ_TIMEOUT_NS);
+                pa_memblock_release(b);
+
+                if (got > 0) {
+                    zero_reads = 0;
+                    update_latency_capture(u, stream);
+
+                    if (pa_atomic_load(&u->source_state) == PA_SOURCE_RUNNING &&
+                        !pa_atomic_load(&u->shutdown)) {
+                        if (pa_atomic_load(&u->queued_chunks) < MAX_QUEUED_CHUNKS) {
+                            pa_memchunk chunk;
+
+                            chunk.memblock = b;
+                            chunk.index = 0;
+                            chunk.length = (size_t) got * u->frame_size;
+
+                            pa_atomic_inc(&u->queued_chunks);
+                            pa_asyncmsgq_post(u->aaudio_msgq, PA_MSGOBJECT(u->source),
+                                              SOURCE_MESSAGE_POST, NULL, 0, &chunk, NULL);
+                        } else if (pa_log_ratelimit(PA_LOG_WARN))
+                            pa_log_warn("AAudio source: data queue full, dropping %d frames", (int) got);
+                    }
+
+                    pa_memblock_unref(b);
+                } else if (got == 0) {
+                    pa_memblock_unref(b);
+
+                    /* 连续超时无数据时同步一次流状态，及时发现对端断开/停止 */
+                    if (++zero_reads >= 5) {
+                        aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNKNOWN;
+
+                        zero_reads = 0;
+                        res = AAudioStream_waitForStateChange(
+                            stream, AAUDIO_STREAM_STATE_UNKNOWN, &next, 0);
+                        if (res == AAUDIO_OK)
+                            stream_state = next;
+                        else
+                            stream_state = AAudioStream_getState(stream);
+
+                        if (stream_state != AAUDIO_STREAM_STATE_STARTED)
+                            pa_log_warn("AAudio source stream state changed to %d while reading",
+                                        (int) stream_state);
+                    }
+                } else {
+                    pa_memblock_unref(b);
+
+                    if (pa_atomic_load(&u->source_state) == PA_SOURCE_RUNNING &&
+                        !pa_atomic_load(&u->shutdown)) {
+                        pa_log_warn("AAudioStream_read() failed: %d (%s)",
+                                    (int) got, AAudio_convertResultToText(got));
+                        close_stream_capture(u, &stream);
+                        stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+                        retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                    }
+                }
+                continue;
+            }
+
+            /* 未启动/已停止（OPEN/STOPPED 等）：启动流 */
+            if (stream_state == AAUDIO_STREAM_STATE_OPEN ||
+                stream_state == AAUDIO_STREAM_STATE_STOPPED ||
+                stream_state == AAUDIO_STREAM_STATE_PAUSED ||
+                stream_state == AAUDIO_STREAM_STATE_FLUSHED) {
+                if (pa_atomic_load(&u->shutdown) ||
+                    pa_atomic_load(&u->source_state) != PA_SOURCE_RUNNING)
+                    continue;
+
+                /* 已发出 requestStart 但客户端状态尚未切到 STARTING/STARTED：
+                 * 等待状态变化，绝不重复调用 requestStart */
+                if (start_requested) {
+                    aaudio_stream_state_t next = stream_state;
+
+                    if (pa_rtclock_now() >= start_deadline) {
+                        pa_log_warn("AAudio source start timed out (state=%d), reopening", (int) stream_state);
+                        close_stream_capture(u, &stream);
+                        stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+                        start_requested = false;
+                        retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                        continue;
+                    }
+
+                    res = AAudioStream_waitForStateChange(stream, stream_state, &next, 20 * 1000 * 1000);
+                    if (res == AAUDIO_OK)
+                        stream_state = next;
+                    else
+                        stream_state = AAudioStream_getState(stream);
+                    continue;
+                }
+
+                res = AAudioStream_requestStart(stream);
+                if (res != AAUDIO_OK) {
+                    pa_log_warn("AAudioStream_requestStart() failed: %d (%s)",
+                                (int) res, AAudio_convertResultToText(res));
+                    close_stream_capture(u, &stream);
+                    stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+                    start_requested = false;
+                    retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                    continue;
+                }
+
+                start_requested = true;
+                start_deadline = pa_rtclock_now() + START_TIMEOUT_USEC;
+                stream_state = AAudioStream_getState(stream);
+                zero_reads = 0;
+                continue;
+            }
+
+            /* 流断开/关闭/未知：关闭后重建 */
+            if (stream_state == AAUDIO_STREAM_STATE_DISCONNECTED ||
+                stream_state == AAUDIO_STREAM_STATE_CLOSED ||
+                stream_state == AAUDIO_STREAM_STATE_UNINITIALIZED ||
+                stream_state == AAUDIO_STREAM_STATE_UNKNOWN) {
+                pa_log_warn("AAudio source stream invalid (state=%d), reopening", (int) stream_state);
+                close_stream_capture(u, &stream);
+                stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+                retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                continue;
+            }
+
+            /* 过渡态（STARTING/STOPPING/PAUSING/FLUSHING 等）：等待变化 */
+            {
+                aaudio_stream_state_t next = stream_state;
+
+                if (start_deadline == 0)
+                    start_deadline = pa_rtclock_now() + START_TIMEOUT_USEC;
+                if (pa_rtclock_now() >= start_deadline) {
+                    pa_log_warn("AAudio source start timed out (state=%d), reopening", (int) stream_state);
+                    close_stream_capture(u, &stream);
+                    stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+                    retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                    continue;
+                }
+
+                res = AAudioStream_waitForStateChange(stream, stream_state, &next, 20 * 1000 * 1000);
+                if (res == AAUDIO_OK)
+                    stream_state = next;
+                else
+                    stream_state = AAudioStream_getState(stream);
+            }
+            continue;
+        }
+
+        /* ---- IDLE（常规空闲）：保持流打开，不启动、不读取 ---- */
+        if (target == PA_SOURCE_IDLE) {
+            if (!stream) {
+                if (retry_after > 0 && pa_rtclock_now() < retry_after) {
+                    pa_msleep(20);
+                    continue;
+                }
+                retry_after = 0;
+                start_requested = false;
+
+                stream = open_input_stream_capture(u);
+                if (!stream) {
+                    if (pa_log_ratelimit(PA_LOG_WARN))
+                        pa_log_warn("Failed to open AAudio input stream in IDLE, will retry.");
+                    retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                    continue;
+                }
+
+                /* 新打开的流处于 OPEN（未 start），不计 AppOps 录音时长 */
+                stream_state = stream_state_after_open(stream);
+                start_deadline = 0;
+                zero_reads = 0;
+                continue;
+            }
+
+            /* 从 RUNNING 回到 IDLE：停掉流（STOPPED，不关闭，不再读取） */
+            if (stream_state != AAUDIO_STREAM_STATE_OPEN &&
+                stream_state != AAUDIO_STREAM_STATE_STOPPED) {
+                pa_log_debug("AAudio source IDLE: stopping input stream without closing (state=%d)",
+                             (int) stream_state);
+                stream_state = stop_stream_wait_stopped(stream, stream_state);
+                start_requested = false;
+                pa_atomic_store(&u->latency_usec, 0);
+
+                if (stream_state != AAUDIO_STREAM_STATE_STOPPED &&
+                    stream_state != AAUDIO_STREAM_STATE_OPEN) {
+                    pa_log_warn("AAudio source: failed to stop stream for IDLE (state=%d), closing",
+                                (int) stream_state);
+                    close_stream_capture(u, &stream);
+                    stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+                    start_requested = false;
+                    retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
+                    continue;
+                }
+            }
+
+            /* 常规空闲：不读取流，等待状态变化（RUNNING/SUSPENDED/销毁） */
             pa_mutex_lock(u->mutex);
-            while (!pa_atomic_load(&u->want_running) && !pa_atomic_load(&u->shutdown))
+            while (pa_atomic_load(&u->source_state) == PA_SOURCE_IDLE &&
+                   !pa_atomic_load(&u->shutdown))
                 pa_cond_wait(u->cond, u->mutex);
             pa_mutex_unlock(u->mutex);
             continue;
         }
 
-        if (!stream) {
-            if (retry_after > 0 && pa_rtclock_now() < retry_after) {
-                pa_msleep(20);
-                continue;
-            }
-            retry_after = 0;
-
-            stream = open_input_stream_capture(u);
-            if (!stream) {
-                if (pa_log_ratelimit(PA_LOG_WARN))
-                    pa_log_warn("Failed to open AAudio input stream, will retry.");
-                retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
-                continue;
-            }
-
-            /* openStream 可能耗时，期间 PA 可能已回到空闲：绝不启动一个已经不需要的流 */
-            if (!pa_atomic_load(&u->want_running) || pa_atomic_load(&u->shutdown)) {
-                close_stream_capture(u, &stream);
-                state = AAUDIO_STREAM_STATE_UNINITIALIZED;
-                continue;
-            }
-
-            res = AAudioStream_requestStart(stream);
-            if (res != AAUDIO_OK) {
-                pa_log_warn("AAudioStream_requestStart() failed: %d (%s)",
-                            (int) res, AAudio_convertResultToText(res));
-                close_stream_capture(u, &stream);
-                retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
-                continue;
-            }
-
-            start_deadline = pa_rtclock_now() + START_TIMEOUT_USEC;
-            state = AAudioStream_getState(stream);
+        /* ---- SUSPENDED（idle 挂起）及其它非活动状态：直接关闭流 ---- */
+        if (stream) {
+            pa_log_debug("AAudio source state %s: stopping and closing input stream",
+                         pa_source_state_to_string((pa_source_state_t) target));
+            close_stream_capture(u, &stream);
+            stream_state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+            start_requested = false;
             zero_reads = 0;
-            continue;
+            retry_after = 0;
         }
 
-        if (state != AAUDIO_STREAM_STATE_STARTED) {
-            aaudio_stream_state_t next = state;
-
-            if (state == AAUDIO_STREAM_STATE_DISCONNECTED ||
-                state == AAUDIO_STREAM_STATE_STOPPED ||
-                state == AAUDIO_STREAM_STATE_CLOSED ||
-                state == AAUDIO_STREAM_STATE_UNINITIALIZED ||
-                state == AAUDIO_STREAM_STATE_UNKNOWN) {
-                pa_log_warn("AAudio source stream stopped unexpectedly (state=%d), reopening", (int) state);
-                close_stream_capture(u, &stream);
-                state = AAUDIO_STREAM_STATE_UNINITIALIZED;
-                retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
-                continue;
-            }
-
-            if (pa_rtclock_now() >= start_deadline) {
-                pa_log_warn("AAudio source start timed out (state=%d), reopening", (int) state);
-                close_stream_capture(u, &stream);
-                state = AAUDIO_STREAM_STATE_UNINITIALIZED;
-                retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
-                continue;
-            }
-
-            /* STARTING（或瞬态），等待状态变化；20ms 超时以便及时响应空闲/销毁 */
-            res = AAudioStream_waitForStateChange(stream, state, &next, 20 * 1000 * 1000);
-            if (res == AAUDIO_OK)
-                state = next;
-            else
-                state = AAudioStream_getState(stream);
-            continue;
-        }
-
-        /* state == STARTED：常规拷贝读，一次读一块（约 10ms） */
-        {
-            pa_memblock *b;
-            void *buf;
-            aaudio_result_t got;
-            size_t max_bytes = (size_t) u->frames_per_read * u->frame_size;
-
-            b = pa_memblock_new(u->core->mempool, max_bytes);
-            buf = pa_memblock_acquire(b);
-            got = AAudioStream_read(stream, buf, u->frames_per_read, READ_TIMEOUT_NS);
-            pa_memblock_release(b);
-
-            if (got > 0) {
-                zero_reads = 0;
-                update_latency_capture(u, stream);
-
-                if (pa_atomic_load(&u->want_running) && !pa_atomic_load(&u->shutdown)) {
-                    if (pa_atomic_load(&u->queued_chunks) < MAX_QUEUED_CHUNKS) {
-                        pa_memchunk chunk;
-
-                        chunk.memblock = b;
-                        chunk.index = 0;
-                        chunk.length = (size_t) got * u->frame_size;
-
-                        pa_atomic_inc(&u->queued_chunks);
-                        pa_asyncmsgq_post(u->aaudio_msgq, PA_MSGOBJECT(u->source),
-                                          SOURCE_MESSAGE_POST, NULL, 0, &chunk, NULL);
-                    } else if (pa_log_ratelimit(PA_LOG_WARN))
-                        pa_log_warn("AAudio source: data queue full, dropping %d frames", (int) got);
-                }
-
-                pa_memblock_unref(b);
-            } else if (got == 0) {
-                pa_memblock_unref(b);
-
-                /* 连续超时无数据时同步一次流状态，及时发现对端断开/停止 */
-                if (++zero_reads >= 5) {
-                    aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNKNOWN;
-
-                    zero_reads = 0;
-                    res = AAudioStream_waitForStateChange(
-                        stream, AAUDIO_STREAM_STATE_UNKNOWN, &next, 0);
-                    if (res == AAUDIO_OK)
-                        state = next;
-                    else
-                        state = AAudioStream_getState(stream);
-
-                    if (state != AAUDIO_STREAM_STATE_STARTED)
-                        pa_log_warn("AAudio source stream state changed to %d while reading", (int) state);
-                }
-            } else {
-                pa_memblock_unref(b);
-
-                if (pa_atomic_load(&u->want_running) && !pa_atomic_load(&u->shutdown)) {
-                    pa_log_warn("AAudioStream_read() failed: %d (%s)",
-                                (int) got, AAudio_convertResultToText(got));
-                    close_stream_capture(u, &stream);
-                    state = AAUDIO_STREAM_STATE_UNINITIALIZED;
-                    retry_after = pa_rtclock_now() + OPEN_RETRY_USEC;
-                }
-            }
-        }
+        /* 等待状态离开当前非活动状态或销毁 */
+        pa_mutex_lock(u->mutex);
+        while (pa_atomic_load(&u->source_state) == target &&
+               !pa_atomic_load(&u->shutdown))
+            pa_cond_wait(u->cond, u->mutex);
+        pa_mutex_unlock(u->mutex);
     }
 
     close_stream_capture(u, &stream);
@@ -506,30 +646,24 @@ static int source_process_msg(pa_msgobject *o, int code, void *data, int64_t off
     return pa_source_process_msg(o, code, data, offset, chunk);
 }
 
-/* 在 PA IO 线程中执行：根据 PA source 状态切换采集线程的 want_running。 */
+/* 在 PA IO 线程中执行：把 PA source 状态变化通知采集线程。 */
 static int source_set_state_in_io_thread_cb(pa_source *s, pa_source_state_t new_state,
                                             pa_suspend_cause_t new_suspend_cause) {
     struct userdata *u;
-    bool was_running, now_running;
 
     pa_assert(s);
     pa_assert_se(u = s->userdata);
     (void) new_suspend_cause;
 
-    was_running = (s->thread_info.state == PA_SOURCE_RUNNING);
-    now_running = (new_state == PA_SOURCE_RUNNING);
-
-    if (was_running != now_running) {
-        pa_log_debug("AAudio source state %s -> %s, %s input stream",
+    if (s->thread_info.state != new_state)
+        pa_log_debug("AAudio source state %s -> %s",
                      pa_source_state_to_string(s->thread_info.state),
-                     pa_source_state_to_string(new_state),
-                     now_running ? "opening" : "closing");
+                     pa_source_state_to_string(new_state));
 
-        pa_mutex_lock(u->mutex);
-        pa_atomic_store(&u->want_running, now_running ? 1 : 0);
-        pa_cond_signal(u->cond, 1);
-        pa_mutex_unlock(u->mutex);
-    }
+    pa_mutex_lock(u->mutex);
+    pa_atomic_store(&u->source_state, (int) new_state);
+    pa_cond_signal(u->cond, 1);
+    pa_mutex_unlock(u->mutex);
 
     return 0;
 }
@@ -583,7 +717,7 @@ int pa__init(pa_module *m) {
     u->cond = pa_cond_new();
 
     pa_atomic_store(&u->shutdown, 0);
-    pa_atomic_store(&u->want_running, 0);
+    pa_atomic_store(&u->source_state, PA_SOURCE_INIT);
     pa_atomic_store(&u->queued_chunks, 0);
     pa_atomic_store(&u->latency_usec, 0);
 
@@ -773,13 +907,10 @@ void pa__done(pa_module *m) {
     if (u->mutex && u->cond) {
         pa_mutex_lock(u->mutex);
         pa_atomic_store(&u->shutdown, 1);
-        pa_atomic_store(&u->want_running, 0);
         pa_cond_signal(u->cond, 1);
         pa_mutex_unlock(u->mutex);
-    } else {
+    } else
         pa_atomic_store(&u->shutdown, 1);
-        pa_atomic_store(&u->want_running, 0);
-    }
 
     if (u->capture_thread) {
         pa_thread_free(u->capture_thread);
